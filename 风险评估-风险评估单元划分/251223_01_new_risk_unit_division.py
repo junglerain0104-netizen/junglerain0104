@@ -1,79 +1,343 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-风险评估单元划分工具
+风险评估单元划分工具（管道合并+真正节点拆分+平行优先版）
 核心功能：
-1. 提取路网有效节点（交叉点+端点，避免过度拆分）
+1. 提取路网有效节点（基于度数判断：端点+交叉点，过滤弯折点）
 2. 按节点拆分道路，生成带唯一ID的道路段
-3. 强制10m拆分管线，保留原始管道ID和分段序号
-4. 10m管道段匹配最近道路段（过滤无效匹配）
-5. 按「原始管道ID + 匹配道路段ID」生成风险单元（同一管道在同路段的10m段合并）
-6. 导出Excel可直接打开的管道-道路关联表
-7. 全程语义化命名、详细日志输出、结果文件分类标识
+2.5. 管道处理：
+   - 先用linemerge合并所有管线（忽略原始分段）
+   - 找真正的节点（端点、交叉点、大角度拐点）
+   - 过滤弯折点（度数=2且方向相近的点）
+   - 只在真正节点处拆分
+3. 管线段匹配道路段（平行优先：先筛平行的，再选最近的）
+4. 调用高德API为管线相关的无名节点获取POI名称（最大200m）
+5. 按「匹配道路段ID」生成风险单元（同一路段的管线合并）
+6. 导出Excel
+
+管道节点判断：
+- 度数=1 → 端点（保留）
+- 度数=2 → 看方向变化，小于30度是弯折点（过滤），否则是拐点（保留）
+- 度数>=3 → 交叉点（保留）
 """
 
-# 导入依赖库（确保全量导入，无遗漏）
 import geopandas as gpd
 import pandas as pd
-from shapely.geometry import Point, LineString, MultiLineString, box
-from shapely.ops import unary_union
+from shapely.geometry import Point, LineString, MultiLineString, MultiPoint, box
+from shapely.ops import unary_union, linemerge
+from shapely.validation import make_valid
 import numpy as np
 from pathlib import Path
 import warnings
-warnings.filterwarnings('ignore')  # 屏蔽无关警告，避免干扰日志
+import requests
+import time
+import re
+warnings.filterwarnings('ignore')
 
 
-# ==================== 配置区域（可根据实际需求修改）====================
-# 输入文件路径（请确认路径正确，相对/绝对路径均可）
-INPUT_ROAD_SHP = r"E:\微信文件\WeChat Files\wxid_2wzfir9ge5x122\FileStorage\File\2025-11\qujing_pipeline_info_202511251724\output_roads_by_YunNan_province\曲靖市道路信息\曲靖市道路信息.shp"           # 道路网络数据
-INPUT_PIPELINE_SHP = r"E:\0_inspur\1008YunNan\0000最终输出\Gas\马龙区merge带管径4490偏移后修改后标定后zlzw.shp"       # 管线数据（可以是JSON）
+# ==================== 配置区域 ====================
+INPUT_ROAD_SHP = r"C:\Users\28547\Desktop\曲靖市道路信息\曲靖市道路信息.shp"
+INPUT_PIPELINE_SHP = r"C:\Users\28547\Desktop\曲靖燃气管线_所有信息.json"
+OUTPUT_DIR = r"C:\Users\28547\Desktop"
 
-# 输出目录
-OUTPUT_DIR = r"E:\微信文件\WeChat Files\wxid_2wzfir9ge5x122\FileStorage\File\2025-11\qujing_pipeline_info_202511251724\251223风险单元划分02"
+# 核心参数
+NODE_MERGE_TOLERANCE = 2.0    # 节点合并容差（米）
+ANGLE_THRESHOLD = 30          # 弯折点判断角度阈值（度）
+MAX_MATCH_DISTANCE = 50.0     # 管线-道路最大匹配距离（米）
+SEARCH_BUFFER = 100.0         # 搜索范围（米）
 
+# 平行匹配参数
+PARALLEL_THRESHOLD = 30       # 夹角小于此值认为"平行"（度）
 
-# 核心参数（可根据实际情况调整）
-PIPELINE_SPLIT_LENGTH = 10.0  # 管线强制拆分长度（固定10m，符合需求）
-NODE_TOLERANCE = 1.0          # 节点合并容差（米），避免重复节点导致过度拆分
-MAX_MATCH_DISTANCE = 50.0     # 管线-道路最大匹配距离（米），过滤距离过远的无效匹配（已从10m增大到50m）
-SEARCH_BUFFER = 100.0         # 空间索引搜索缓冲区（米），用于扩大候选道路查找范围
+# ==================== 高德API配置 ====================
+USE_POI_NAMING = True  # 是否启用POI命名（需要高德API Key）
+AMAP_API_KEY = "815de02e08197a7495782f1ac58598a2"  # 你的高德API Key
+POI_SEARCH_RADII = [100, 200]  # 搜索半径（最大200米）
+POI_API_DELAY = 0.1  # API调用间隔（秒）
+POI_RETRY_COUNT = 3  # 失败重试次数
+POI_RETRY_DELAY = 2.0  # 重试前等待时间（秒）
+MAX_POI_CALLS = 20  # 最大API调用次数（测试用）
+# ==================== 高德API配置结束 ====================
 
-# 输出文件名（带“精准版”标识，避免与旧文件混淆）
-OUTPUT_INTERSECTIONS = "精准版_交叉点_端点.shp"          # 有效节点结果
-OUTPUT_SPLIT_ROADS = "精准版_拆分后道路段.shp"          # 拆分后道路段（带唯一ID）
-OUTPUT_SPLIT_PIPELINES = "精准版_10m拆分管线段.shp"     # 10m拆分管线结果
-OUTPUT_MATCHED_PIPELINES = "精准版_管线匹配道路结果.shp" # 管线-道路匹配结果
-OUTPUT_RISK_UNITS = "精准版_风险评估单元.shp"           # 最终风险单元结果
-OUTPUT_RELATION_CSV = "精准版_管道-道路关联表.csv"       # 管道-道路关联表（Excel可打开）
-# 投影坐标系（曲靖适用：EPSG:32648，UTM zone 48N，单位：米）
+# 输出文件名
+OUTPUT_INTERSECTIONS = "精准版_交叉点_端点.shp"
+OUTPUT_SPLIT_ROADS = "精准版_拆分后道路段.shp"
+OUTPUT_PIPE_NODES = "精准版_管线节点.shp"
+OUTPUT_SPLIT_PIPES = "精准版_拆分后管线段.shp"
+OUTPUT_MATCHED_PIPELINES = "精准版_管线匹配道路结果.shp"
+OUTPUT_RISK_UNITS = "精准版_风险评估单元.shp"
+OUTPUT_RELATION_CSV = "精准版_管道-道路关联表.csv"
+OUTPUT_RISK_UNIT_EXCEL = "精准版_风险评估单元详细表.csv"
+
 PROJECTED_CRS = "EPSG:32648"
 # ==================== 配置区域结束 ====================
 
 
+def search_nearby_poi(lon: float, lat: float, radii: list = None) -> dict:
+    """
+    调用高德周边搜索API获取最近的POI
+    逐级扩大搜索半径直到找到POI，支持失败重试
+    
+    参数：
+        lon: 经度
+        lat: 纬度
+        radii: 搜索半径列表（米），会逐个尝试直到找到结果
+    
+    返回：
+        {
+            "poi_name": POI名称,
+            "poi_type": POI类型,
+            "poi_address": POI地址,
+            "poi_distance": 距离（米）,
+            "search_radius": 实际搜索成功的半径,
+            "success": 是否成功
+        }
+    """
+    if not AMAP_API_KEY:
+        return {"success": False, "error": "未配置API Key"}
+    
+    if radii is None:
+        radii = POI_SEARCH_RADII
+    
+    url = "https://restapi.amap.com/v5/place/around"
+    
+    for radius in radii:
+        params = {
+            "key": AMAP_API_KEY,
+            "location": f"{lon},{lat}",
+            "radius": radius,
+            "page_size": 1,  # 只取最近的1个
+            "output": "json"
+        }
+        
+        # 重试机制
+        for retry in range(POI_RETRY_COUNT):
+            try:
+                response = requests.get(url, params=params, timeout=10)
+                data = response.json()
+                
+                if data.get("status") == "1" and data.get("pois") and len(data["pois"]) > 0:
+                    poi = data["pois"][0]
+                    return {
+                        "success": True,
+                        "poi_name": poi.get("name", ""),
+                        "poi_type": poi.get("type", ""),
+                        "poi_address": poi.get("address", ""),
+                        "poi_distance": poi.get("distance", ""),
+                        "poi_id": poi.get("id", ""),
+                        "search_radius": radius  # 记录成功的搜索半径
+                    }
+                # 请求成功但没找到POI，跳出重试循环，尝试更大半径
+                break
+                
+            except Exception as e:
+                if retry < POI_RETRY_COUNT - 1:
+                    # 还有重试机会，等待后重试
+                    time.sleep(POI_RETRY_DELAY)
+                    continue
+                else:
+                    # 重试次数用完，返回错误
+                    return {"success": False, "error": str(e)[:50]}
+    
+    # 所有半径都试过了，还是没找到
+    return {"success": False, "error": f"200m内无POI"}
+
+
+def enhance_nodes_with_poi(nodes_gdf: gpd.GeoDataFrame, target_node_ids: set = None) -> gpd.GeoDataFrame:
+    """
+    用高德POI增强节点命名
+    
+    参数：
+        nodes_gdf: 节点GeoDataFrame
+        target_node_ids: 只处理这些节点ID（如果为None则处理所有需要命名的节点）
+    
+    规则：
+    - 含"无名道路"的节点：用POI名称替换
+    - "交叉XXXX"/"端点XXXX"格式的节点：用POI名称替换
+    - 有名道路+无名道路的交叉：优化为"有名道路(POI附近)路口"
+    - 重名POI添加后缀编号
+    """
+    if not USE_POI_NAMING:
+        print("  ⏭️ 跳过POI命名（USE_POI_NAMING = False）")
+        nodes_gdf["poi_called"] = "否"
+        return nodes_gdf
+    
+    print("\n" + "=" * 80)
+    print("POI命名：调用高德API为节点获取POI名称")
+    print("=" * 80)
+    print(f"  📋 配置信息：")
+    print(f"    - 搜索半径：{POI_SEARCH_RADII} 米（逐级扩大）")
+    print(f"    - 最大调用次数：{MAX_POI_CALLS} 次")
+    print(f"    - 调用间隔：{POI_API_DELAY} 秒")
+    print(f"    - 失败重试：{POI_RETRY_COUNT} 次（间隔 {POI_RETRY_DELAY} 秒）")
+    
+    # 转换为经纬度坐标系（高德API需要）
+    nodes_wgs84 = nodes_gdf.to_crs("EPSG:4326")
+    
+    # 添加POI相关列
+    nodes_gdf["poi_name"] = ""
+    nodes_gdf["poi_type"] = ""
+    nodes_gdf["poi_address"] = ""
+    nodes_gdf["poi_distance"] = ""
+    nodes_gdf["poi_called"] = "否"  # 标记是否调用了API
+    nodes_gdf["original_node_name"] = nodes_gdf["node_name"].copy()  # 保留原始名称
+    
+    # 统计
+    total_nodes = len(nodes_gdf)
+    poi_success_count = 0
+    poi_fail_count = 0
+    api_call_count = 0
+    
+    # 判断是否需要POI命名的正则
+    unnamed_pattern = re.compile(r'无名道路_\d+')
+    numbered_pattern = re.compile(r'^(交叉|端点)\d{4}$')
+    
+    # 筛选需要处理的节点
+    need_poi_indices = []
+    for idx in range(len(nodes_gdf)):
+        node_id = nodes_gdf.loc[idx, "node_id"]
+        node_name = nodes_gdf.loc[idx, "node_name"]
+        
+        # 如果指定了目标节点，只处理目标节点
+        if target_node_ids is not None and node_id not in target_node_ids:
+            continue
+        
+        has_unnamed = bool(unnamed_pattern.search(node_name))
+        is_numbered = bool(numbered_pattern.match(node_name))
+        if has_unnamed or is_numbered:
+            need_poi_indices.append(idx)
+    
+    need_poi_count = len(need_poi_indices)
+    actual_to_call = min(need_poi_count, MAX_POI_CALLS)
+    
+    print(f"\n  📊 节点分析：")
+    print(f"    - 总节点数：{total_nodes:,} 个")
+    if target_node_ids is not None:
+        print(f"    - 管线相关节点：{len(target_node_ids):,} 个")
+    print(f"    - 需要POI命名：{need_poi_count:,} 个")
+    print(f"    - 实际将调用：{actual_to_call:,} 次")
+    
+    if actual_to_call == 0:
+        print(f"  ✅ 无需调用API")
+        return nodes_gdf
+    
+    print(f"\n  🚀 开始调用高德API...")
+    print(f"  " + "-" * 60)
+    
+    # 用于记录POI名称出现次数（处理重名）
+    poi_name_counter = {}
+    
+    for i, idx in enumerate(need_poi_indices):
+        # 检查是否达到调用上限
+        if api_call_count >= MAX_POI_CALLS:
+            print(f"\n  ⚠️ 已达到最大调用次数 {MAX_POI_CALLS}，停止调用")
+            print(f"    剩余 {need_poi_count - api_call_count} 个节点未处理")
+            break
+        
+        node_name = nodes_gdf.loc[idx, "node_name"]
+        node_type = nodes_gdf.loc[idx, "node_type"]
+        
+        # 获取经纬度
+        lon = nodes_wgs84.loc[idx, "geometry"].x
+        lat = nodes_wgs84.loc[idx, "geometry"].y
+        
+        # 调用高德API（自动逐级扩大搜索半径）
+        api_call_count += 1
+        poi_result = search_nearby_poi(lon, lat)
+        
+        # 打印进度
+        progress_pct = (api_call_count / actual_to_call) * 100
+        
+        if poi_result["success"]:
+            poi_success_count += 1
+            poi_name = poi_result["poi_name"]
+            poi_type_short = poi_result["poi_type"][:15] if poi_result["poi_type"] else ""
+            search_radius = poi_result.get("search_radius", "?")
+            poi_dist = poi_result.get("poi_distance", "?")
+            
+            # 保存POI信息
+            nodes_gdf.loc[idx, "poi_name"] = poi_name
+            nodes_gdf.loc[idx, "poi_type"] = poi_result["poi_type"]
+            nodes_gdf.loc[idx, "poi_address"] = poi_result["poi_address"]
+            nodes_gdf.loc[idx, "poi_distance"] = poi_result["poi_distance"]
+            nodes_gdf.loc[idx, "poi_called"] = "是"
+            
+            # 处理重名：记录POI名称出现次数
+            if poi_name not in poi_name_counter:
+                poi_name_counter[poi_name] = 0
+            poi_name_counter[poi_name] += 1
+            
+            # 生成新名称
+            has_unnamed = bool(unnamed_pattern.search(node_name))
+            is_numbered = bool(numbered_pattern.match(node_name))
+            
+            if is_numbered:
+                if node_type == "交叉点":
+                    base_name = f"{poi_name}路口"
+                else:
+                    base_name = f"{poi_name}附近"
+            elif has_unnamed:
+                real_roads = nodes_gdf.loc[idx, "real_road_names"]
+                if real_roads:
+                    first_road = real_roads.split(";")[0]
+                    base_name = f"{first_road}({poi_name}附近)路口"
+                else:
+                    if node_type == "交叉点":
+                        base_name = f"{poi_name}路口"
+                    else:
+                        base_name = f"{poi_name}附近"
+            else:
+                base_name = node_name
+            
+            # 如果POI重名（出现次数>1），添加后缀编号
+            if poi_name_counter[poi_name] > 1:
+                new_name = f"{base_name}_{poi_name_counter[poi_name]}"
+            else:
+                new_name = base_name
+            
+            nodes_gdf.loc[idx, "node_name"] = new_name
+            
+            # 打印成功信息（包含搜索半径和距离）
+            suffix = f"_{poi_name_counter[poi_name]}" if poi_name_counter[poi_name] > 1 else ""
+            print(f"  [{api_call_count:3d}/{actual_to_call}] {progress_pct:5.1f}% ✅ {node_name[:20]:20s} → {poi_name[:15]}{suffix} ({poi_dist}m, r={search_radius}m)")
+        else:
+            poi_fail_count += 1
+            nodes_gdf.loc[idx, "poi_called"] = "是(失败)"
+            error_msg = poi_result.get("error", "未知错误")[:25]
+            print(f"  [{api_call_count:3d}/{actual_to_call}] {progress_pct:5.1f}% ❌ {node_name[:20]:20s} → 失败: {error_msg}")
+        
+        # API调用间隔
+        time.sleep(POI_API_DELAY)
+    
+    print(f"  " + "-" * 60)
+    print(f"\n  📊 POI命名统计：")
+    print(f"    - 实际API调用：{api_call_count:,} 次")
+    print(f"    - 调用成功：{poi_success_count:,} 次 ({poi_success_count/max(api_call_count,1)*100:.1f}%)")
+    print(f"    - 调用失败：{poi_fail_count:,} 次")
+    
+    # 统计重名POI
+    duplicate_pois = {k: v for k, v in poi_name_counter.items() if v > 1}
+    if duplicate_pois:
+        print(f"    - 重名POI：{len(duplicate_pois)} 个（已添加后缀编号）")
+    
+    print(f"  ✅ POI命名完成")
+    return nodes_gdf
+
+
 def load_data(file_path: str) -> gpd.GeoDataFrame:
-    """
-    加载空间数据（兼容SHP/JSON/GEOJSON格式）
-    功能细节：
-    - 自动识别文件格式，适配不同编码（utf-8/gbk）
-    - 过滤空几何数据，避免后续处理报错
-    - 输出详细加载日志（要素数、坐标系、几何类型）
-    """
+    """加载空间数据"""
     print(f"\n正在加载数据：{file_path}")
     try:
-        # 区分JSON/GEOJSON和SHP格式
         if file_path.endswith(('.json', '.geojson')):
             gdf = gpd.read_file(file_path)
         else:
-            # 优先用utf-8编码，失败则用gbk（适配中文路径/属性）
             try:
                 gdf = gpd.read_file(file_path, encoding='utf-8')
             except:
                 gdf = gpd.read_file(file_path, encoding='gbk')
         
-        # 过滤空几何数据（避免后续计算报错）
         gdf = gdf.dropna(subset=['geometry']).reset_index(drop=True)
         
-        # 输出加载成功日志
         print(f"  ✅ 加载成功")
         print(f"    - 要素数量：{len(gdf):,} 条")
         print(f"    - 坐标系：{gdf.crs}")
@@ -82,750 +346,1610 @@ def load_data(file_path: str) -> gpd.GeoDataFrame:
     
     except Exception as e:
         print(f"  ❌ 加载失败：{str(e)}")
-        print(f"  请检查：1.文件路径是否正确 2.文件是否损坏 3.是否安装对应依赖库")
-        raise  # 抛出异常，终止程序（避免后续无效执行）
+        raise
 
 
 def extract_valid_intersections(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    仅提取2类节点：
-    1. 道路整体端点：整条道路的起点+终点（不管原始是否是MultiLineString）
-    2. 交叉点：≥2条道路交汇的点
-    彻底解决直线上多余点的问题
+    精确提取节点（基于度数判断）：
+    - 度=1：端点（保留）
+    - 度>=3：交叉点（保留）
+    - 度=2：判断角度，方向差异大才是交叉点，否则是弯折点（过滤）
     """
     print("\n" + "=" * 80)
-    print("步骤1：提取节点（仅道路整体端点+交叉点）")
+    print("步骤1：提取节点（基于度数判断，精确过滤弯折点）")
     print("=" * 80)
 
-    # 辅助函数：合并道路为单个线段+简化，只保留整体起点/终点
-    def merge_and_simplify_road(geom, tolerance=2.0):
-        # 1. 合并MultiLineString为单个LineString（去掉子线段的中间端点）
+    # ==================== 辅助函数 ====================
+    def simplify_road(geom, tolerance=2.0):
+        """简化道路几何，处理MultiLineString"""
+        if geom is None or geom.is_empty:
+            return None
         if isinstance(geom, MultiLineString):
-            all_coords = []
-            for line in geom.geoms:
-                all_coords.extend(list(line.coords))
-            # 去重相邻重复坐标
-            unique_coords = [all_coords[0]]
-            for c in all_coords[1:]:
-                if c != unique_coords[-1]:
-                    unique_coords.append(c)
-            geom = LineString(unique_coords)
-        # 2. 简化几何（只保留整体形状，不产生新顶点）
+            lines = list(geom.geoms)
+            if len(lines) == 1:
+                geom = lines[0]
+            else:
+                try:
+                    merged = linemerge(geom)
+                    if isinstance(merged, LineString):
+                        geom = merged
+                    else:
+                        geom = max(lines, key=lambda x: x.length)
+                except:
+                    geom = max(lines, key=lambda x: x.length)
         return geom.simplify(tolerance, preserve_topology=True)
 
-    # 1. 预处理：合并道路为单个线段+简化
-    print("  正在合并道路为单个线段（仅起点/终点）...")
-    roads_gdf["merged_geom"] = roads_gdf["geometry"].apply(lambda g: merge_and_simplify_road(g))
+    def get_direction_vector(line, at_start=True):
+        """获取线段在起点或终点的方向向量"""
+        coords = list(line.coords)
+        if len(coords) < 2:
+            return None
+        
+        if at_start:
+            p1 = coords[0]
+            for i in range(1, min(len(coords), 5)):
+                p2 = coords[i]
+                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+                dist = np.sqrt(dx*dx + dy*dy)
+                if dist > 0.1:
+                    return (dx/dist, dy/dist)
+            return None
+        else:
+            p2 = coords[-1]
+            for i in range(len(coords)-2, max(-1, len(coords)-6), -1):
+                p1 = coords[i]
+                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+                dist = np.sqrt(dx*dx + dy*dy)
+                if dist > 0.1:
+                    return (dx/dist, dy/dist)
+            return None
 
-    # 2. 收集节点：仅收集【整条道路的整体起点+整体终点】
-    node_map = {}  # {坐标: [道路名列表]}
-    print("  正在提取道路整体端点...")
+    def angle_between_vectors(v1, v2):
+        """计算两个向量之间的夹角（0-180度）"""
+        if v1 is None or v2 is None:
+            return 90
+        dot = v1[0]*v2[0] + v1[1]*v2[1]
+        dot = max(-1, min(1, dot))
+        return np.arccos(dot) * 180 / np.pi
+
+    def is_same_direction(v1, v2, threshold=ANGLE_THRESHOLD):
+        """判断两个向量是否方向相近"""
+        angle = angle_between_vectors(v1, v2)
+        return angle < threshold or angle > (180 - threshold)
+
+    def get_valid_string(row, field):
+        """获取有效的字符串值"""
+        try:
+            val = row[field] if field in row.index else None
+        except:
+            val = None
+        if val is None or pd.isna(val):
+            return None
+        val_str = str(val).strip()
+        if val_str == '' or val_str.lower() in ('none', 'nan'):
+            return None
+        return val_str
+
+    # ==================== 1. 预处理道路 ====================
+    print("  正在预处理道路数据...")
+    roads_gdf = roads_gdf.copy()
+    roads_gdf["merged_geom"] = roads_gdf["geometry"].apply(simplify_road)
+    roads_gdf = roads_gdf[roads_gdf["merged_geom"].notna()].reset_index(drop=True)
+    print(f"    有效道路数：{len(roads_gdf):,} 条")
+
+    # ==================== 2. 获取道路名称 ====================
+    print("  正在获取道路名称...")
+    name_fields = ['NAME', 'name', 'Name', '道路名称', '道路名', '路名', 
+                   'NAME_CHN', 'ROAD_NAME', 'RoadName', 'road_name',
+                   'street', 'STREET', 'Street', '街道名', '街道',
+                   'FNAME', 'fname', 'FName', 'ENTINAME', 'entiname',
+                   'display_name', 'DISPLAY_NAME', 'mc', 'MC', 'road']
     
-    # 先读取所有道路的真实名称
-    road_name_map = {}  # {idx: 道路名称}
+    road_name_map = {}
     unnamed_count = 0
     
-    for idx, row in roads_gdf.iterrows():
-        # 尝试获取真实道路名称（多个可能的字段）
-        road_name = (row.get('NAME') or row.get('name') or row.get('道路名称') or 
-                     row.get('NAME_CHN') or row.get('ROAD_NAME') or row.get('RoadName') or
-                     row.get('路名') or row.get('street') or row.get('STREET'))
+    for road_idx, row in roads_gdf.iterrows():
+        road_name = None
+        for field in name_fields:
+            val = get_valid_string(row, field)
+            if val:
+                road_name = val
+                break
         
-        if road_name is None or str(road_name).strip() == '' or str(road_name).lower() == 'none':
-            road_name = f"无名道路_{idx:06d}"
-            unnamed_count += 1
+        if road_name:
+            road_name_map[road_idx] = road_name
         else:
-            road_name = str(road_name)
-        
-        road_name_map[idx] = road_name
-        
+            road_name_map[road_idx] = None
+            unnamed_count += 1
+    
+    named_count = len(roads_gdf) - unnamed_count
+    print(f"    - 有名道路：{named_count:,} 条 ({named_count/len(roads_gdf)*100:.1f}%)")
+    print(f"    - 无名道路：{unnamed_count:,} 条 ({unnamed_count/len(roads_gdf)*100:.1f}%)")
+
+    # ==================== 3. 收集端点并统计度数 ====================
+    print("  正在收集道路端点...")
+    point_connections = {}
+    
+    for road_idx, row in roads_gdf.iterrows():
         geom = row["merged_geom"]
-        # 仅取整条道路的起点和终点（无中间顶点）
+        if geom is None or geom.is_empty:
+            continue
+        
         coords = list(geom.coords)
         if len(coords) < 2:
             continue
-        # 只收集整体起点、整体终点
-        for coord in [coords[0], coords[-1]]:
-            coord_key = (round(coord[0], 6), round(coord[1], 6))
-            if coord_key not in node_map:
-                node_map[coord_key] = []
-            if road_name not in node_map[coord_key]:
-                node_map[coord_key].append(road_name)
-    
-    print(f"  道路名称统计：有名称 {len(road_name_map)-unnamed_count} 条，无名称 {unnamed_count} 条")
-
-    # 3. 提取节点：仅提取【交叉点】（≥2条道路交汇的点）
-    print("  正在提取道路交叉点...")
-    road_sindex = roads_gdf.sindex
-    processed_pairs = set()
-
-    for idx1, row1 in roads_gdf.iterrows():
-        if idx1 % 1000 == 0 and idx1 > 0:
-            print(f"    进度：{idx1:,}/{len(roads_gdf):,} 条道路")
         
-        geom1 = row1["merged_geom"]
-        road1_name = road_name_map[idx1]  # 使用真实道路名称
-        bbox1 = geom1.bounds
-        candidate_idx = list(road_sindex.query(box(*bbox1), predicate='intersects'))
+        road_name = road_name_map.get(road_idx)
         
-        for idx2 in candidate_idx:
-            if idx2 <= idx1 or (idx1, idx2) in processed_pairs:
-                continue
-            processed_pairs.add((idx1, idx2))
-            
-            row2 = roads_gdf.loc[idx2]
-            geom2 = row2["merged_geom"]
-            road2_name = road_name_map[idx2]  # 使用真实道路名称
-            intersect = geom1.intersection(geom2)
-            
-            # 仅保留"点类型"的交叉点（排除线重叠）
-            if isinstance(intersect, Point):
-                coord_key = (round(intersect.x, 6), round(intersect.y, 6))
-                if coord_key not in node_map:
-                    node_map[coord_key] = []
-                for name in [road1_name, road2_name]:
-                    if name not in node_map[coord_key]:
-                        node_map[coord_key].append(name)
-
-    # 4. 生成节点数据
-    print("  正在生成节点标识...")
-    all_nodes = []
-    node_id_counter = 1
-
-    for coord_key, road_list in node_map.items():
-        node_type = "交叉点" if len(road_list) >= 2 else "端点"
-        node_name = f"{road_list[0]}与{road_list[1]}交叉点" if node_type == "交叉点" else f"{road_list[0]}_端点"
-        node_id = f"{node_type[:2]}{node_id_counter:04d}"
+        # 起点
+        start_coord = (round(coords[0][0], 3), round(coords[0][1], 3))
+        start_dir = get_direction_vector(geom, at_start=True)
         
-        all_nodes.append({
-            "geometry": Point(coord_key),
-            "node_id": node_id,
-            "node_name": node_name,
-            "node_type": node_type,
-            "related_roads": ";".join(road_list),
-            "road_count": len(road_list)
+        if start_coord not in point_connections:
+            point_connections[start_coord] = []
+        point_connections[start_coord].append({
+            "road_idx": road_idx,
+            "road_name": road_name,
+            "is_start": True,
+            "direction": start_dir,
+            "point": Point(coords[0])
         })
-        node_id_counter += 1
+        
+        # 终点
+        end_coord = (round(coords[-1][0], 3), round(coords[-1][1], 3))
+        end_dir = get_direction_vector(geom, at_start=False)
+        
+        if end_coord not in point_connections:
+            point_connections[end_coord] = []
+        point_connections[end_coord].append({
+            "road_idx": road_idx,
+            "road_name": road_name,
+            "is_start": False,
+            "direction": end_dir,
+            "point": Point(coords[-1])
+        })
+    
+    print(f"    收集到的点数：{len(point_connections):,} 个")
 
-    # 5. 合并重复节点（容差2米）
-    nodes_gdf = gpd.GeoDataFrame(all_nodes, crs=roads_gdf.crs)
-    nodes_gdf = nodes_gdf.dissolve(
-        by=nodes_gdf.geometry.buffer(2.0),
-        aggfunc={
-            "node_id": "first",
-            "node_name": "first",
-            "node_type": "first",
-            "related_roads": lambda x: ";".join(set(x.str.cat(sep=";").split(";"))),
-            "road_count": "max"
-        }
-    ).reset_index(drop=True)
+    # ==================== 4. Union-Find合并邻近点 ====================
+    print(f"  正在合并邻近点（容差：{NODE_MERGE_TOLERANCE}米）...")
+    
+    point_list = list(point_connections.keys())
+    n_points = len(point_list)
+    
+    class UnionFind:
+        def __init__(self, n):
+            self.parent = list(range(n))
+            self.rank = [0] * n
+        
+        def find(self, x):
+            if self.parent[x] != x:
+                self.parent[x] = self.find(self.parent[x])
+            return self.parent[x]
+        
+        def union(self, x, y):
+            px, py = self.find(x), self.find(y)
+            if px == py:
+                return
+            if self.rank[px] < self.rank[py]:
+                px, py = py, px
+            self.parent[py] = px
+            if self.rank[px] == self.rank[py]:
+                self.rank[px] += 1
+    
+    uf = UnionFind(n_points)
+    
+    # 空间索引加速
+    points_gdf_temp = gpd.GeoDataFrame(
+        {"idx": range(n_points)},
+        geometry=[Point(p) for p in point_list],
+        crs=roads_gdf.crs
+    )
+    point_sindex = points_gdf_temp.sindex
+    
+    for i in range(n_points):
+        pt = point_list[i]
+        query_box = box(
+            pt[0] - NODE_MERGE_TOLERANCE,
+            pt[1] - NODE_MERGE_TOLERANCE,
+            pt[0] + NODE_MERGE_TOLERANCE,
+            pt[1] + NODE_MERGE_TOLERANCE
+        )
+        candidates = list(point_sindex.query(query_box, predicate='intersects'))
+        
+        for j in candidates:
+            if j <= i:
+                continue
+            pt2 = point_list[j]
+            dist = np.sqrt((pt[0]-pt2[0])**2 + (pt[1]-pt2[1])**2)
+            if dist <= NODE_MERGE_TOLERANCE:
+                uf.union(i, j)
+    
+    # 合并点的连接信息
+    merged_points = {}
+    for i in range(n_points):
+        root = uf.find(i)
+        if root not in merged_points:
+            merged_points[root] = {"connections": [], "coords": []}
+        merged_points[root]["connections"].extend(point_connections[point_list[i]])
+        merged_points[root]["coords"].append(point_list[i])
+    
+    print(f"    合并后的点数：{len(merged_points):,} 个")
 
-    # 重新生成连续ID
+    # ==================== 5. 根据度数判断节点类型 ====================
+    print("  正在根据度数判断节点类型...")
+    
+    nodes = []
+    stats = {"端点": 0, "交叉点": 0, "弯折点_过滤": 0}
+    intersection_counter = 1
+    endpoint_counter = 1
+    
+    for root_idx, data in merged_points.items():
+        connections = data["connections"]
+        coords = data["coords"]
+        degree = len(connections)
+        
+        # 计算中心点
+        center_x = np.mean([c[0] for c in coords])
+        center_y = np.mean([c[1] for c in coords])
+        center_point = Point(center_x, center_y)
+        
+        # 收集相关道路名称
+        road_names_set = set()
+        road_idx_set = set()
+        for c in connections:
+            road_idx_set.add(c['road_idx'])
+            if c.get('road_name'):
+                road_names_set.add(c['road_name'])
+        
+        real_road_names = list(road_names_set)
+        related_road_indices = list(road_idx_set)
+        
+        if degree == 1:
+            node_type = "端点"
+            stats["端点"] += 1
+        
+        elif degree >= 3:
+            node_type = "交叉点"
+            stats["交叉点"] += 1
+        
+        else:  # degree == 2
+            conn1, conn2 = connections[0], connections[1]
+            dir1 = conn1["direction"]
+            dir2 = conn2["direction"]
+            
+            # 调整方向
+            if not conn1["is_start"] and dir1 is not None:
+                dir1 = (-dir1[0], -dir1[1])
+            if not conn2["is_start"] and dir2 is not None:
+                dir2 = (-dir2[0], -dir2[1])
+            
+            if is_same_direction(dir1, dir2, ANGLE_THRESHOLD):
+                stats["弯折点_过滤"] += 1
+                continue
+            else:
+                node_type = "交叉点"
+                stats["交叉点"] += 1
+        
+        # 生成节点名称（初始版本，后续会被POI增强）
+        if node_type == "交叉点":
+            if len(real_road_names) >= 2:
+                node_name = f"{real_road_names[0]}与{real_road_names[1]}交叉口"
+            elif len(real_road_names) == 1:
+                # 有一个有名道路，另一个是无名道路
+                node_name = f"{real_road_names[0]}与无名道路_{related_road_indices[0]:06d}交叉口"
+            else:
+                node_name = f"交叉{intersection_counter:04d}"
+                intersection_counter += 1
+        else:
+            if len(real_road_names) >= 1:
+                node_name = f"{real_road_names[0]}端点"
+            else:
+                node_name = f"端点{endpoint_counter:04d}"
+                endpoint_counter += 1
+        
+        nodes.append({
+            "geometry": center_point,
+            "node_type": node_type,
+            "node_name": node_name,
+            "real_road_names": ";".join(real_road_names) if real_road_names else "",
+            "road_count": len(related_road_indices),
+            "degree": degree
+        })
+    
+    print(f"    - 端点：{stats['端点']:,} 个")
+    print(f"    - 交叉点：{stats['交叉点']:,} 个")
+    print(f"    - 过滤的弯折点：{stats['弯折点_过滤']:,} 个")
+
+    if not nodes:
+        print("  ⚠️ 警告：未提取到任何节点！")
+        return gpd.GeoDataFrame(columns=["geometry", "node_name", "node_type"], crs=roads_gdf.crs)
+
+    nodes_gdf = gpd.GeoDataFrame(nodes, crs=roads_gdf.crs)
     nodes_gdf["node_id"] = [f"{row['node_type'][:2]}{i+1:04d}" for i, row in nodes_gdf.iterrows()]
-
-    # 统计输出
-    print(f"\n  📊 节点统计：")
-    print(f"    - 总节点数：{len(nodes_gdf):,} 个")
-    print(f"    - 交叉点：{len(nodes_gdf[nodes_gdf['node_type']=='交叉点']):,} 个")
-    print(f"    - 端点：{len(nodes_gdf[nodes_gdf['node_type']=='端点']):,} 个")
-    print(f"  ✅ 步骤1完成：仅保留道路整体端点+交叉点（无任何多余点）")
-
+    
+    print(f"  ✅ 步骤1完成：提取到 {len(nodes_gdf):,} 个有效节点")
     return nodes_gdf
 
+
 def split_roads_by_valid_nodes(roads_gdf: gpd.GeoDataFrame, nodes_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """
-    按有效节点拆分道路，生成带唯一ID的道路段
-    功能细节：
-    - 只按“交叉点+端点”拆分，避免过度拆分
-    - 为每个道路段生成双字段名称：语义化名称（交叉点名称）+ ID名称（交叉点ID）
-    - 保留原始道路的核心属性，便于追溯
-    """
+    """按有效节点拆分道路"""
     print("\n" + "=" * 80)
-    print("步骤2：按有效节点拆分道路（生成唯一道路段ID+双字段名称）")
+    print("步骤2：按有效节点拆分道路")
     print("=" * 80)
 
-    # 1. 构建节点坐标→节点信息的映射（加速后续匹配）
+    # 构建节点坐标映射
     node_info_map = {}
     for _, row in nodes_gdf.iterrows():
-        coord_key = (round(row.geometry.x, 6), round(row.geometry.y, 6))
+        coord_key = (round(row.geometry.x, 3), round(row.geometry.y, 3))
         node_info_map[coord_key] = {
             "node_id": row["node_id"],
             "node_name": row["node_name"]
         }
 
-    # 2. 拆分道路（按节点拆分）
-    split_road_segments = []  # 存储拆分后的道路段
-    segment_id_counter = 1  # 道路段唯一ID计数器
-    unnamed_road_count = 0  # 统计无名称道路数量
+    def get_valid_string(row, field):
+        try:
+            val = row[field] if field in row.index else None
+        except:
+            val = None
+        if val is None or pd.isna(val):
+            return None
+        val_str = str(val).strip()
+        if val_str == '' or val_str.lower() in ('none', 'nan'):
+            return None
+        return val_str
 
-    print(f"  正在拆分道路（共 {len(roads_gdf):,} 条原始道路）...")
+    name_fields = ['NAME', 'name', 'Name', '道路名称', '道路名', '路名', 
+                   'NAME_CHN', 'ROAD_NAME', 'RoadName', 'road_name',
+                   'street', 'STREET', 'Street', '街道名', '街道',
+                   'FNAME', 'fname', 'FName', 'ENTINAME', 'entiname',
+                   'display_name', 'DISPLAY_NAME', 'mc', 'MC', 'road']
+
+    split_road_segments = []
+    segment_id_counter = 1
+    unnamed_road_count = 0
+
+    print(f"  正在拆分道路（共 {len(roads_gdf):,} 条）...")
     for idx, row in roads_gdf.iterrows():
-        # 输出进度（每1000条道路更新一次）
         if idx % 1000 == 0 and idx > 0:
-            print(f"    进度：{idx:,}/{len(roads_gdf):,} 条道路")
+            print(f"    进度：{idx:,}/{len(roads_gdf):,}")
         
-        # 处理道路名称（尝试多个可能的字段，无名称时自动命名）
-        road_name = (row.get('NAME') or row.get('name') or row.get('道路名称') or 
-                     row.get('NAME_CHN') or row.get('ROAD_NAME') or row.get('RoadName') or
-                     row.get('路名') or row.get('street') or row.get('STREET'))
+        # 获取道路名称
+        road_name = None
+        for field in name_fields:
+            val = get_valid_string(row, field)
+            if val:
+                road_name = val
+                break
         
-        if road_name is None or str(road_name).strip() == '' or str(road_name).lower() == 'none':
+        if not road_name:
             road_name = f"无名道路_{idx:06d}"
             unnamed_road_count += 1
-        else:
-            road_name = str(road_name)
         
-        # 处理道路几何（支持MultiLineString）
+        # 处理几何
         geom = row.geometry
-        lines = list(geom.geoms) if isinstance(geom, MultiLineString) else [geom]
+        if isinstance(geom, MultiLineString):
+            lines = list(geom.geoms)
+            if len(lines) == 1:
+                geom = lines[0]
+            else:
+                try:
+                    merged = linemerge(geom)
+                    if isinstance(merged, LineString):
+                        geom = merged
+                    else:
+                        geom = max(lines, key=lambda x: x.length)
+                except:
+                    geom = max(lines, key=lambda x: x.length)
         
-        for line in lines:
-            line_length = line.length
-            if line_length < 1e-3:  # 过滤极短道路（长度接近0，无意义）
-                continue
-            
-            # 筛选当前道路边界框内的节点（缩小匹配范围，提升效率）
-            line_bbox = line.bounds
-            # 用cx索引快速筛选边界框内的节点
-            candidate_nodes = nodes_gdf.cx[
-                line_bbox[0]:line_bbox[2],  # x范围（最小x到最大x）
-                line_bbox[1]:line_bbox[3]   # y范围（最小y到最大y）
-            ].copy()
-            
-            if candidate_nodes.empty:  # 无匹配节点，跳过当前线段
-                continue
-            
-            # 计算节点到当前道路的距离（确保是数值型，避免之前的类型错误）
-            candidate_nodes["distance_to_road"] = candidate_nodes.geometry.distance(line)
-            # 只保留道路上的节点（距离≤NODE_TOLERANCE，视为在道路上）
-            road_nodes = candidate_nodes[candidate_nodes["distance_to_road"] < NODE_TOLERANCE].copy()
-            
-            if len(road_nodes) < 2:  # 节点数量<2，无法拆分，跳过
-                continue
-            
-            # 按节点在道路上的“投影距离”排序（确保拆分顺序正确，从起点到终点）
-            road_nodes["project_distance"] = road_nodes.geometry.apply(lambda p: line.project(p))
-            road_nodes = road_nodes.sort_values("project_distance").reset_index(drop=True)
+        if not isinstance(geom, LineString) or geom.length < 1e-3:
+            continue
+        
+        line = geom
+        line_bbox = line.bounds
+        
+        # 找这条道路上的节点
+        candidate_nodes = nodes_gdf.cx[
+            line_bbox[0]-NODE_MERGE_TOLERANCE:line_bbox[2]+NODE_MERGE_TOLERANCE,
+            line_bbox[1]-NODE_MERGE_TOLERANCE:line_bbox[3]+NODE_MERGE_TOLERANCE
+        ].copy()
+        
+        if candidate_nodes.empty:
+            continue
+        
+        candidate_nodes["distance_to_road"] = candidate_nodes.geometry.distance(line)
+        road_nodes = candidate_nodes[candidate_nodes["distance_to_road"] < NODE_MERGE_TOLERANCE].copy()
+        
+        if len(road_nodes) < 2:
+            continue
+        
+        road_nodes["project_distance"] = road_nodes.geometry.apply(lambda p: line.project(p))
+        road_nodes = road_nodes.sort_values("project_distance").reset_index(drop=True)
 
-            # 按排序后的节点拆分道路，生成道路段
-            for i in range(len(road_nodes) - 1):
-                # 获取当前段的起点和终点节点
-                start_node = road_nodes.iloc[i]
-                end_node = road_nodes.iloc[i + 1]
-                
-                # 计算道路段的起止距离（在原始道路上的投影位置）
-                start_dist = start_node["project_distance"]
-                end_dist = end_node["project_distance"]
-                
-                # 生成道路段几何（从起点投影点到终点投影点的线段）
-                start_point = line.interpolate(start_dist)
-                end_point = line.interpolate(end_dist)
-                segment_geom = LineString([start_point, end_point])
-                
-                # 计算道路段长度（米）
-                segment_length = segment_geom.length
-                if segment_length < 1e-3:  # 过滤极短道路段（无意义）
-                    continue
-                
-                # 双字段名称：1.语义化名称（交叉点名称） 2.ID名称（交叉点ID）
-                segment_name = f"{start_node['node_name']}到{end_node['node_name']}"  # 语义化名称
-                segment_name_by_id = f"{start_node['node_id']}到{end_node['node_id']}"  # 交叉点ID名称
-                
-                # 组装道路段数据（保留原始道路属性，便于追溯）
-                segment_data = {
-                    "geometry": segment_geom,  # 道路段几何（线）
-                    "road_segment_id": f"ROAD_SEG_{segment_id_counter:06d}",  # 道路段唯一ID（6位补零）
-                    "original_road_name": road_name,  # 原始道路名称
-                    "segment_name": segment_name,  # 字段1：语义化名称（交叉点名称）
-                    "segment_name_by_id": segment_name_by_id,  # 字段2：ID名称（交叉点ID）
-                    "start_node_id": start_node["node_id"],  # 起点节点ID
-                    "end_node_id": end_node["node_id"],  # 终点节点ID
-                    "start_node_name": start_node["node_name"],  # 起点节点名称
-                    "end_node_name": end_node["node_name"],  # 终点节点名称
-                    "segment_length_m": segment_length,  # 道路段长度（米）
-                    "original_road_idx": idx  # 原始道路在输入数据中的索引
-                }
-                
-                # 添加原始道路的其他属性（前缀“orig_”，避免与新属性冲突）
-                original_attrs = row.to_dict()
-                del original_attrs["geometry"]  # 移除几何属性（已重新生成）
-                for attr_key, attr_val in original_attrs.items():
-                    segment_data[f"orig_{attr_key}"] = attr_val
-                
-                split_road_segments.append(segment_data)
-                segment_id_counter += 1
+        for i in range(len(road_nodes) - 1):
+            start_node = road_nodes.iloc[i]
+            end_node = road_nodes.iloc[i + 1]
+            
+            start_dist = start_node["project_distance"]
+            end_dist = end_node["project_distance"]
+            
+            if end_dist - start_dist < 1e-3:
+                continue
+            
+            start_point = line.interpolate(start_dist)
+            end_point = line.interpolate(end_dist)
+            segment_geom = LineString([start_point, end_point])
+            
+            segment_length = segment_geom.length
+            if segment_length < 1e-3:
+                continue
+            
+            segment_name = f"{start_node['node_name']}到{end_node['node_name']}"
+            
+            # 获取POI信息（如果有）
+            start_poi = start_node.get("poi_name", "") if "poi_name" in start_node.index else ""
+            end_poi = end_node.get("poi_name", "") if "poi_name" in end_node.index else ""
+            start_poi_called = start_node.get("poi_called", "否") if "poi_called" in start_node.index else "否"
+            end_poi_called = end_node.get("poi_called", "否") if "poi_called" in end_node.index else "否"
+            
+            segment_data = {
+                "geometry": segment_geom,
+                "road_segment_id": f"ROAD_SEG_{segment_id_counter:06d}",
+                "original_road_name": road_name,
+                "segment_name": segment_name,
+                "start_node_id": start_node["node_id"],
+                "end_node_id": end_node["node_id"],
+                "start_node_name": start_node["node_name"],
+                "end_node_name": end_node["node_name"],
+                "start_poi": start_poi,
+                "end_poi": end_poi,
+                "start_poi_called": start_poi_called,
+                "end_poi_called": end_poi_called,
+                "segment_length_m": segment_length
+            }
+            
+            split_road_segments.append(segment_data)
+            segment_id_counter += 1
 
-    # 生成拆分后的道路段数据集
     split_roads_gdf = gpd.GeoDataFrame(split_road_segments, crs=roads_gdf.crs)
 
-    # 输出拆分统计信息
     print(f"\n  📊 道路拆分统计：")
     print(f"    - 原始道路数：{len(roads_gdf):,} 条")
     print(f"    - 拆分后道路段数：{len(split_roads_gdf):,} 条")
-    print(f"    - 平均每条道路拆分段数：{len(split_roads_gdf)/len(roads_gdf):.1f} 段")
-    
-    # 道路名称统计
-    named_road_count = len(roads_gdf) - unnamed_road_count
-    print(f"\n  📊 道路名称统计：")
-    print(f"    - 有原始名称：{named_road_count:,} 条 ({named_road_count/len(roads_gdf)*100:.1f}%)")
-    print(f"    - 无名称（自动命名）：{unnamed_road_count:,} 条 ({unnamed_road_count/len(roads_gdf)*100:.1f}%)")
-    
-    if unnamed_road_count == len(roads_gdf):
-        print(f"    ⚠️  警告：所有道路都没有名称！")
-        print(f"    💡 建议：检查道路数据的字段，可能名称字段不是'NAME'")
-    elif unnamed_road_count > len(roads_gdf) * 0.5:
-        print(f"    ⚠️  提示：超过50%的道路没有名称")
-    
-    print(f"  ✅ 步骤2完成：道路拆分成功，生成双字段名称的道路段")
+    print(f"    - 无名称道路：{unnamed_road_count:,} 条")
+    print(f"  ✅ 步骤2完成")
 
     return split_roads_gdf
 
 
-def split_pipelines_by_10m(pipelines_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+def get_line_direction_vector(geom):
+    """获取线段的主方向向量（归一化）"""
+    if geom is None or geom.is_empty:
+        return None
+    
+    if isinstance(geom, MultiLineString):
+        # 取最长的线
+        geom = max(geom.geoms, key=lambda x: x.length)
+    
+    coords = list(geom.coords)
+    if len(coords) < 2:
+        return None
+    
+    # 用起点和终点计算整体方向
+    start = coords[0]
+    end = coords[-1]
+    dx = end[0] - start[0]
+    dy = end[1] - start[1]
+    length = np.sqrt(dx*dx + dy*dy)
+    
+    if length < 1e-6:
+        return None
+    
+    return (dx/length, dy/length)
+
+
+def get_longest_segment_direction(geom):
     """
-    强制按10m拆分管线，保留原始管道ID和分段序号
-    功能细节：
-    - 无论原始管线长度，统一拆分为≤10m的线段（最后一段可能不足10m）
-    - 为每个10m管线段生成唯一ID（原始管道ID_分段序号）
-    - 保留原始管线的核心属性，便于追溯
-    - 处理MultiLineString，确保拆分完整
+    获取管线中最长直线段的方向
+    处理管道有大角度弯曲的情况，按最长部分来算方向
+    """
+    if geom is None or geom.is_empty:
+        return None
+    
+    if isinstance(geom, MultiLineString):
+        # 找最长的子线
+        geom = max(geom.geoms, key=lambda x: x.length)
+    
+    coords = list(geom.coords)
+    if len(coords) < 2:
+        return None
+    
+    if len(coords) == 2:
+        # 只有两个点，直接算
+        dx = coords[1][0] - coords[0][0]
+        dy = coords[1][1] - coords[0][1]
+        length = np.sqrt(dx*dx + dy*dy)
+        if length < 1e-6:
+            return None
+        return (dx/length, dy/length)
+    
+    # 找最长的线段
+    max_length = 0
+    best_direction = None
+    
+    for i in range(len(coords) - 1):
+        dx = coords[i+1][0] - coords[i][0]
+        dy = coords[i+1][1] - coords[i][1]
+        seg_length = np.sqrt(dx*dx + dy*dy)
+        
+        if seg_length > max_length:
+            max_length = seg_length
+            if seg_length > 1e-6:
+                best_direction = (dx/seg_length, dy/seg_length)
+    
+    # 如果最长段太短，回退到整体方向
+    total_length = geom.length
+    if max_length < total_length * 0.3:  # 最长段不到总长30%，用整体方向
+        return get_line_direction_vector(geom)
+    
+    return best_direction
+
+
+def calculate_direction_angle(v1, v2):
+    """
+    计算两个方向向量的夹角（0-90度）
+    0度=完全平行，90度=完全垂直
+    """
+    if v1 is None or v2 is None:
+        return 90  # 无法计算时返回垂直
+    
+    # 点积
+    dot = v1[0]*v2[0] + v1[1]*v2[1]
+    dot = max(-1, min(1, dot))  # 防止浮点误差
+    
+    # 夹角（0-180度），用abs因为方向可能相反
+    angle = np.arccos(abs(dot)) * 180 / np.pi
+    
+    return angle  # 0-90度
+
+
+def calculate_parallel_length(pipe_geom, road_geom, angle_threshold=30, distance_threshold=30, sample_interval=5):
+    """
+    计算管线与道路平行且靠近的长度
+    
+    方法：沿管线每隔sample_interval米采样一个点，检查：
+    1. 该点到道路的距离是否小于distance_threshold
+    2. 该段管线的方向是否与道路平行（夹角小于angle_threshold）
+    
+    只有同时满足"近"和"平行"的部分才计入
+    """
+    if pipe_geom is None or road_geom is None:
+        return 0
+    
+    if pipe_geom.is_empty or road_geom.is_empty:
+        return 0
+    
+    # 获取道路方向
+    road_dir = get_line_direction_vector(road_geom)
+    if road_dir is None:
+        return 0
+    
+    # 处理MultiLineString
+    if isinstance(pipe_geom, MultiLineString):
+        total = 0
+        for line in pipe_geom.geoms:
+            total += calculate_parallel_length(line, road_geom, angle_threshold, distance_threshold, sample_interval)
+        return total
+    
+    # 沿管线采样
+    pipe_length = pipe_geom.length
+    if pipe_length < 1:
+        return 0
+    
+    parallel_length = 0
+    coords = list(pipe_geom.coords)
+    
+    # 沿线采样检查
+    current_dist = 0
+    while current_dist < pipe_length:
+        try:
+            # 获取当前位置的点
+            point = pipe_geom.interpolate(current_dist)
+            
+            # 检查距离
+            dist_to_road = point.distance(road_geom)
+            
+            if dist_to_road <= distance_threshold:
+                # 距离OK，检查方向
+                # 获取管线在该点附近的方向
+                next_dist = min(current_dist + sample_interval, pipe_length)
+                if next_dist > current_dist:
+                    next_point = pipe_geom.interpolate(next_dist)
+                    dx = next_point.x - point.x
+                    dy = next_point.y - point.y
+                    seg_len = np.sqrt(dx*dx + dy*dy)
+                    
+                    if seg_len > 0.1:
+                        pipe_dir = (dx/seg_len, dy/seg_len)
+                        angle = calculate_direction_angle(pipe_dir, road_dir)
+                        
+                        if angle <= angle_threshold:
+                            # 既近又平行，计入
+                            parallel_length += sample_interval
+            
+            current_dist += sample_interval
+            
+        except:
+            current_dist += sample_interval
+            continue
+    
+    return parallel_length
+
+
+def calculate_avg_distance_along_pipe(pipe_geom, road_geom, sample_interval=10):
+    """
+    计算管线沿线到道路的平均距离
+    沿管线每隔sample_interval米采样，计算平均距离
+    """
+    if pipe_geom is None or road_geom is None:
+        return float('inf')
+    
+    if pipe_geom.is_empty or road_geom.is_empty:
+        return float('inf')
+    
+    # 处理MultiLineString
+    if isinstance(pipe_geom, MultiLineString):
+        total_dist = 0
+        total_len = 0
+        for line in pipe_geom.geoms:
+            avg_d = calculate_avg_distance_along_pipe(line, road_geom, sample_interval)
+            if avg_d < float('inf'):
+                total_dist += avg_d * line.length
+                total_len += line.length
+        if total_len > 0:
+            return total_dist / total_len
+        return float('inf')
+    
+    pipe_length = pipe_geom.length
+    if pipe_length < 1:
+        return pipe_geom.distance(road_geom)
+    
+    distances = []
+    current_dist = 0
+    
+    while current_dist <= pipe_length:
+        try:
+            point = pipe_geom.interpolate(current_dist)
+            dist_to_road = point.distance(road_geom)
+            distances.append(dist_to_road)
+        except:
+            pass
+        current_dist += sample_interval
+    
+    if distances:
+        return np.mean(distances)
+    return float('inf')
+
+
+def split_pipelines(pipes_gdf: gpd.GeoDataFrame):
+    """
+    拆分管道（按真正的交点和端点）
+    
+    逻辑：
+    1. 先把所有管线合并成连通的网络（忽略原始分段）
+    2. 收集所有端点，合并邻近点
+    3. 根据度数判断：度数=1是端点，度数>=3是交叉点，度数=2要看角度
+    4. 过滤掉弯折点（度数=2但方向相近）
+    5. 只在真正的节点处拆分
+    
+    返回：(split_pipes_gdf, pipe_nodes_gdf)
     """
     print("\n" + "=" * 80)
-    print(f"步骤3：强制按{PIPELINE_SPLIT_LENGTH}m拆分管线")
+    print("步骤2.5：拆分管道（按真正交点和端点）")
     print("=" * 80)
-
-    split_pipeline_segments = []  # 存储拆分后的10m管线段
-    unnamed_pipe_count = 0  # 统计无ID的管线数量
-
-    print(f"  正在拆分管线（共 {len(pipelines_gdf):,} 条原始管线）...")
-    for idx, row in pipelines_gdf.iterrows():
-        # 输出进度（每100条管线更新一次）
-        if idx % 100 == 0 and idx > 0:
-            print(f"    进度：{idx:,}/{len(pipelines_gdf):,} 条管线")
-        
-        # 处理原始管道ID（无ID时自动生成）
-        original_pipe_id = row.get('id') or row.get('ID') or row.get('pipe_id')
-        if original_pipe_id is None or str(original_pipe_id).strip() == '':
-            original_pipe_id = f"PIPE_{idx:06d}"
-            unnamed_pipe_count += 1
-        else:
-            original_pipe_id = str(original_pipe_id)
-        
-        # 处理管线几何（支持MultiLineString）
+    
+    PIPE_MERGE_TOLERANCE = 2.0
+    BEND_ANGLE_THRESHOLD = 30  # 度数=2时，方向变化小于此角度的是弯折点，过滤掉
+    
+    # 统计原始长度
+    original_total_length = 0
+    all_lines = []
+    
+    for idx, row in pipes_gdf.iterrows():
         geom = row.geometry
-        lines = list(geom.geoms) if isinstance(geom, MultiLineString) else [geom]
-        segment_seq_counter = 1  # 分段序号计数器（按原始管线内部分段）
-
-        for line in lines:
-            line_length = line.length
-            if line_length < 1e-3:  # 过滤极短管线（无意义）
+        if geom is None or geom.is_empty:
+            continue
+        
+        if isinstance(geom, MultiLineString):
+            for line in geom.geoms:
+                if isinstance(line, LineString) and line.length >= 0.01:
+                    all_lines.append(line)
+                    original_total_length += line.length
+        elif isinstance(geom, LineString) and geom.length >= 0.01:
+            all_lines.append(geom)
+            original_total_length += geom.length
+    
+    print(f"  原始管线总长度：{original_total_length:,.1f} 米")
+    print(f"  原始线段数：{len(all_lines)} 条")
+    
+    if len(all_lines) == 0:
+        print("  ⚠️ 没有有效管线")
+        return pipes_gdf.copy(), gpd.GeoDataFrame()
+    
+    # ==================== 1. 合并管线网络 ====================
+    print("  正在合并管线网络...")
+    
+    try:
+        merged = linemerge(all_lines)
+        if isinstance(merged, LineString):
+            merged_lines = [merged]
+        elif isinstance(merged, MultiLineString):
+            merged_lines = list(merged.geoms)
+        else:
+            merged_lines = all_lines
+    except:
+        merged_lines = all_lines
+    
+    print(f"    合并后线段数：{len(merged_lines)} 条")
+    
+    # ==================== 2. 收集端点 ====================
+    print("  正在收集端点...")
+    
+    def get_direction_at_point(line, at_start):
+        """获取线在端点处的方向向量"""
+        coords = list(line.coords)
+        if len(coords) < 2:
+            return None
+        if at_start:
+            dx = coords[1][0] - coords[0][0]
+            dy = coords[1][1] - coords[0][1]
+        else:
+            dx = coords[-1][0] - coords[-2][0]
+            dy = coords[-1][1] - coords[-2][1]
+        length = np.sqrt(dx*dx + dy*dy)
+        if length < 1e-6:
+            return None
+        return (dx/length, dy/length)
+    
+    point_connections = {}
+    
+    for line_idx, line in enumerate(merged_lines):
+        if not isinstance(line, LineString) or line.length < 0.01:
+            continue
+        
+        coords = list(line.coords)
+        if len(coords) < 2:
+            continue
+        
+        # 起点
+        start_coord = (round(coords[0][0], 3), round(coords[0][1], 3))
+        start_dir = get_direction_at_point(line, at_start=True)
+        if start_coord not in point_connections:
+            point_connections[start_coord] = []
+        point_connections[start_coord].append({
+            "line_idx": line_idx,
+            "is_start": True,
+            "direction": start_dir,
+            "point": Point(coords[0])
+        })
+        
+        # 终点
+        end_coord = (round(coords[-1][0], 3), round(coords[-1][1], 3))
+        end_dir = get_direction_at_point(line, at_start=False)
+        if end_coord not in point_connections:
+            point_connections[end_coord] = []
+        point_connections[end_coord].append({
+            "line_idx": line_idx,
+            "is_start": False,
+            "direction": end_dir,
+            "point": Point(coords[-1])
+        })
+    
+    print(f"    端点数：{len(point_connections)} 个")
+    
+    # ==================== 3. Union-Find合并邻近点 ====================
+    print(f"  正在合并邻近点（容差：{PIPE_MERGE_TOLERANCE}米）...")
+    
+    point_list = list(point_connections.keys())
+    n_points = len(point_list)
+    
+    if n_points == 0:
+        print("  ⚠️ 没有找到端点")
+        return pipes_gdf.copy(), gpd.GeoDataFrame()
+    
+    class UnionFind:
+        def __init__(self, n):
+            self.parent = list(range(n))
+        def find(self, x):
+            if self.parent[x] != x:
+                self.parent[x] = self.find(self.parent[x])
+            return self.parent[x]
+        def union(self, x, y):
+            px, py = self.find(x), self.find(y)
+            if px != py:
+                self.parent[py] = px
+    
+    uf = UnionFind(n_points)
+    
+    points_gdf_temp = gpd.GeoDataFrame(
+        {"idx": range(n_points)},
+        geometry=[Point(p) for p in point_list],
+        crs=pipes_gdf.crs
+    )
+    point_sindex = points_gdf_temp.sindex
+    
+    for i in range(n_points):
+        pt = point_list[i]
+        query_box = box(
+            pt[0] - PIPE_MERGE_TOLERANCE,
+            pt[1] - PIPE_MERGE_TOLERANCE,
+            pt[0] + PIPE_MERGE_TOLERANCE,
+            pt[1] + PIPE_MERGE_TOLERANCE
+        )
+        candidates = list(point_sindex.query(query_box, predicate='intersects'))
+        for j in candidates:
+            if j <= i:
+                continue
+            pt2 = point_list[j]
+            dist = np.sqrt((pt[0]-pt2[0])**2 + (pt[1]-pt2[1])**2)
+            if dist <= PIPE_MERGE_TOLERANCE:
+                uf.union(i, j)
+    
+    # 合并点信息
+    merged_points = {}
+    for i in range(n_points):
+        root = uf.find(i)
+        if root not in merged_points:
+            merged_points[root] = {"connections": [], "coords": []}
+        merged_points[root]["connections"].extend(point_connections[point_list[i]])
+        merged_points[root]["coords"].append(point_list[i])
+    
+    print(f"    合并后点数：{len(merged_points)} 个")
+    
+    # ==================== 4. 判断节点类型，过滤弯折点 ====================
+    print("  正在判断节点类型...")
+    
+    def angle_between_vectors(v1, v2):
+        """计算两个向量夹角（0-180度）"""
+        if v1 is None or v2 is None:
+            return 90
+        dot = v1[0]*v2[0] + v1[1]*v2[1]
+        dot = max(-1, min(1, dot))
+        return np.arccos(dot) * 180 / np.pi
+    
+    def is_same_direction(v1, v2, threshold=BEND_ANGLE_THRESHOLD):
+        """判断两个向量是否方向相近（考虑反向）"""
+        angle = angle_between_vectors(v1, v2)
+        return angle < threshold or angle > (180 - threshold)
+    
+    pipe_nodes = []
+    node_id_counter = 1
+    filtered_bend_count = 0
+    
+    for root, data in merged_points.items():
+        connections = data["connections"]
+        coords = data["coords"]
+        degree = len(connections)
+        
+        # 计算中心点
+        center_x = np.mean([c[0] for c in coords])
+        center_y = np.mean([c[1] for c in coords])
+        center_point = Point(center_x, center_y)
+        
+        # 判断节点类型
+        if degree == 1:
+            # 端点，保留
+            node_type = "端点"
+        elif degree == 2:
+            # 度数=2，检查是否为弯折点
+            dir1 = connections[0]["direction"]
+            dir2 = connections[1]["direction"]
+            
+            # 如果两个方向相近，是弯折点，过滤掉
+            if is_same_direction(dir1, dir2):
+                filtered_bend_count += 1
+                continue
+            else:
+                # 方向变化大，是真正的拐点
+                node_type = "拐点"
+        else:
+            # 度数>=3，是交叉点
+            node_type = "交叉点"
+        
+        pipe_nodes.append({
+            "geometry": center_point,
+            "node_id": f"PIPE_NODE_{node_id_counter:06d}",
+            "node_type": node_type,
+            "degree": degree
+        })
+        node_id_counter += 1
+    
+    pipe_nodes_gdf = gpd.GeoDataFrame(pipe_nodes, crs=pipes_gdf.crs)
+    
+    endpoint_count = len(pipe_nodes_gdf[pipe_nodes_gdf["node_type"] == "端点"])
+    intersection_count = len(pipe_nodes_gdf[pipe_nodes_gdf["node_type"] == "交叉点"])
+    corner_count = len(pipe_nodes_gdf[pipe_nodes_gdf["node_type"] == "拐点"])
+    
+    print(f"    有效节点数：{len(pipe_nodes_gdf)} 个")
+    print(f"    - 端点：{endpoint_count} 个")
+    print(f"    - 交叉点：{intersection_count} 个")
+    print(f"    - 拐点：{corner_count} 个")
+    print(f"    - 过滤弯折点：{filtered_bend_count} 个")
+    
+    # ==================== 5. 在节点处拆分管道 ====================
+    print("  正在拆分管道...")
+    
+    split_pipes = []
+    segment_id_counter = 1
+    
+    for line_idx, line in enumerate(merged_lines):
+        if not isinstance(line, LineString) or line.length < 0.01:
+            continue
+        
+        line_bbox = line.bounds
+        
+        # 找这条线上的节点
+        candidate_nodes = pipe_nodes_gdf.cx[
+            line_bbox[0]-PIPE_MERGE_TOLERANCE*2:line_bbox[2]+PIPE_MERGE_TOLERANCE*2,
+            line_bbox[1]-PIPE_MERGE_TOLERANCE*2:line_bbox[3]+PIPE_MERGE_TOLERANCE*2
+        ].copy()
+        
+        if len(candidate_nodes) == 0:
+            # 没有节点，保留整条线
+            split_pipes.append({
+                "geometry": line,
+                "pipe_segment_id": f"PIPE_SEG_{segment_id_counter:06d}",
+                "original_pipe_id": f"MERGED_{line_idx}",
+                "segment_length_m": line.length
+            })
+            segment_id_counter += 1
+            continue
+        
+        # 计算节点到线的距离和投影距离
+        nodes_on_line = []
+        for _, node_row in candidate_nodes.iterrows():
+            dist = node_row.geometry.distance(line)
+            if dist < PIPE_MERGE_TOLERANCE * 2:
+                proj_dist = line.project(node_row.geometry)
+                nodes_on_line.append(proj_dist)
+        
+        if len(nodes_on_line) == 0:
+            split_pipes.append({
+                "geometry": line,
+                "pipe_segment_id": f"PIPE_SEG_{segment_id_counter:06d}",
+                "original_pipe_id": f"MERGED_{line_idx}",
+                "segment_length_m": line.length
+            })
+            segment_id_counter += 1
+            continue
+        
+        # 构建分割点（包含起点和终点）
+        split_distances = [0.0]
+        nodes_on_line.sort()
+        for d in nodes_on_line:
+            if d > split_distances[-1] + 0.5 and d < line.length - 0.5:
+                split_distances.append(d)
+        split_distances.append(line.length)
+        
+        # 拆分
+        from shapely.ops import substring
+        for i in range(len(split_distances) - 1):
+            start_dist = split_distances[i]
+            end_dist = split_distances[i + 1]
+            
+            if end_dist - start_dist < 0.5:
                 continue
             
-            # 计算拆分段数：向上取整（确保最后一段不足10m也保留）
-            num_segments = int(np.ceil(line_length / PIPELINE_SPLIT_LENGTH))
-            
-            # 按10m长度拆分当前管线
-            for seg_idx in range(num_segments):
-                # 计算当前段的起止距离
-                start_dist = seg_idx * PIPELINE_SPLIT_LENGTH
-                end_dist = min((seg_idx + 1) * PIPELINE_SPLIT_LENGTH, line_length)
-                
-                # 获取当前段的起点和终点（在原始管线上插值）
+            try:
+                segment_geom = substring(line, start_dist, end_dist)
+            except:
                 start_point = line.interpolate(start_dist)
                 end_point = line.interpolate(end_dist)
-                
-                # 生成10m管线段几何（线）
                 segment_geom = LineString([start_point, end_point])
-                segment_length = segment_geom.length  # 实际长度（最后一段可能不足10m）
-                
-                # 生成管线段唯一ID（格式：原始管道ID_S分段序号，如PIPE_000001_S001）
-                pipe_segment_id = f"{original_pipe_id}_S{segment_seq_counter:03d}"
-                
-                # 组装管线段数据
-                segment_data = {
-                    "geometry": segment_geom,  # 管线段几何（线）
-                    "pipe_segment_id": pipe_segment_id,  # 10m管线段唯一ID
-                    "original_pipe_id": original_pipe_id,  # 原始管道ID（核心关联字段）
-                    "segment_seq": segment_seq_counter,  # 原始管道内的分段序号
-                    "segment_length_m": segment_length,  # 管线段实际长度（米）
-                    "is_last_segment": (seg_idx == num_segments - 1),  # 是否为最后一段
-                    "original_pipe_idx": idx  # 原始管线在输入数据中的索引
-                }
-                
-                # 添加原始管线的其他属性（前缀“orig_”，避免与新属性冲突）
-                original_attrs = row.to_dict()
-                del original_attrs["geometry"]  # 移除几何属性（已重新生成）
-                for attr_key, attr_val in original_attrs.items():
-                    segment_data[f"orig_{attr_key}"] = attr_val
-                
-                split_pipeline_segments.append(segment_data)
-                segment_seq_counter += 1
-
-    # 生成拆分后的10m管线段数据集
-    split_pipes_gdf = gpd.GeoDataFrame(split_pipeline_segments, crs=pipelines_gdf.crs)
-
-    # 输出拆分统计信息
-    print(f"\n  📊 管线拆分统计：")
-    print(f"    - 原始管线数：{len(pipelines_gdf):,} 条")
-    print(f"    - 10m管线段数：{len(split_pipes_gdf):,} 条")
-    print(f"    - 平均每条管线拆分段数：{len(split_pipes_gdf)/len(pipelines_gdf):.1f} 段")
-    print(f"    - 拆分后管线平均长度：{split_pipes_gdf['segment_length_m'].mean():.2f} 米")
-    if unnamed_pipe_count > 0:
-        print(f"    - 无ID管线数：{unnamed_pipe_count:,} 条（已自动生成ID）")
-    print(f"  ✅ 步骤3完成：10m管线拆分成功")
-
-    return split_pipes_gdf
+            
+            if segment_geom is None or segment_geom.is_empty or segment_geom.length < 0.5:
+                continue
+            
+            split_pipes.append({
+                "geometry": segment_geom,
+                "pipe_segment_id": f"PIPE_SEG_{segment_id_counter:06d}",
+                "original_pipe_id": f"MERGED_{line_idx}",
+                "segment_length_m": segment_geom.length
+            })
+            segment_id_counter += 1
+    
+    split_pipes_gdf = gpd.GeoDataFrame(split_pipes, crs=pipes_gdf.crs)
+    
+    # ==================== 6. 合并短线段 ====================
+    MIN_SEGMENT_LENGTH = 5.0  # 短于5米的线段尝试合并
+    
+    short_count = len(split_pipes_gdf[split_pipes_gdf["segment_length_m"] < MIN_SEGMENT_LENGTH])
+    if short_count > 0:
+        print(f"    短线段（<{MIN_SEGMENT_LENGTH}米）：{short_count} 条（已保留）")
+    
+    # 计算拆分后总长度
+    split_total_length = split_pipes_gdf["segment_length_m"].sum() if len(split_pipes_gdf) > 0 else 0
+    length_ratio = split_total_length / original_total_length * 100 if original_total_length > 0 else 0
+    
+    print(f"\n  📊 管道拆分统计：")
+    print(f"    - 原管道数：{len(pipes_gdf):,} 条")
+    print(f"    - 合并后：{len(merged_lines):,} 条")
+    print(f"    - 拆分后：{len(split_pipes_gdf):,} 段")
+    print(f"    - 原始总长度：{original_total_length:,.1f} 米")
+    print(f"    - 拆分后总长度：{split_total_length:,.1f} 米")
+    print(f"    - 长度保留率：{length_ratio:.2f}%")
+    print(f"  ✅ 步骤2.5完成")
+    
+    return split_pipes_gdf, pipe_nodes_gdf
 
 
-def match_pipelines_to_road_segments(split_pipes_gdf: gpd.GeoDataFrame, split_roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+def match_pipelines_to_road_segments(pipes_gdf: gpd.GeoDataFrame, split_roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    10m管线段匹配最近的道路段（核心关联步骤）
-    功能细节：
-    - 为每个10m管线段匹配"距离最近"的道路段（100%匹配率）
-    - 优先使用空间索引加速，如果找不到候选则全局搜索
-    - 不再过滤距离，确保每条管线都能匹配到最近的道路
+    管线段匹配道路段（平行优先）
+    
+    核心逻辑：
+    1. 计算管线段与每条候选道路的夹角
+    2. 筛选出平行的道路（夹角<30度）
+    3. 在平行的道路里选最近的
+    4. 没有平行的才退回选最近的
     """
     print("\n" + "=" * 80)
-    print("步骤4：10m管线段匹配最近道路段（强制100%匹配）")
+    print("步骤3：管线段匹配道路段（平行优先）")
     print("=" * 80)
-    print(f"  匹配策略：")
-    print(f"    - 优先使用空间索引（搜索缓冲区：{SEARCH_BUFFER}米）")
-    print(f"    - 如果找不到候选，则全局搜索最近道路")
-    print(f"    - 不限制匹配距离，确保100%匹配率 ✅")
+    print(f"  📋 平行阈值：夹角<{PARALLEL_THRESHOLD}度")
+    print(f"  📋 逻辑：先筛平行 → 再选最近")
 
-    # 1. 预处理：创建道路段空间索引（大幅提升匹配效率）
+    # 过滤无效管线几何
+    valid_mask = pipes_gdf.geometry.is_valid & ~pipes_gdf.geometry.is_empty
+    invalid_count = (~valid_mask).sum()
+    if invalid_count > 0:
+        print(f"  ⚠️ 过滤 {invalid_count} 条无效几何的管线")
+        pipes_gdf = pipes_gdf[valid_mask].copy()
+        pipes_gdf = pipes_gdf.reset_index(drop=True)
+
     road_sindex = split_roads_gdf.sindex
-    matched_pipeline_segments = []  # 存储匹配成功的管线段
+    matched_pipelines = []
     
-    # 诊断统计
-    sindex_match_count = 0  # 空间索引匹配数量
-    global_search_count = 0  # 全局搜索数量
-    far_distance_count = 0  # 距离>MAX_MATCH_DISTANCE的数量（仅警告）
+    # 统计
+    sindex_match_count = 0
+    global_search_count = 0
+    far_distance_count = 0
+    parallel_chosen_count = 0   # 因平行而选择非最近道路
+    named_chosen_count = 0      # 因有名而选择非最近道路
 
-    print(f"\n  正在匹配管线-道路（共 {len(split_pipes_gdf):,} 个10m管线段）...")
-    for idx, row in split_pipes_gdf.iterrows():
-        # 输出进度（每500个管线段更新一次）
+    print(f"\n  正在匹配（共 {len(pipes_gdf):,} 条管线）...")
+    
+    skipped_invalid = 0
+    for idx, row in pipes_gdf.iterrows():
         if idx % 500 == 0 and idx > 0:
-            print(f"    进度：{idx:,}/{len(split_pipes_gdf):,} 个管线段（空间索引：{sindex_match_count:,}，全局搜索：{global_search_count:,}）")
+            print(f"    进度：{idx:,}/{len(pipes_gdf):,}")
         
         pipe_geom = row.geometry
-        pipe_segment_id = row["pipe_segment_id"]
-        original_pipe_id = row["original_pipe_id"]
         
-        # 策略1：先尝试用空间索引查找候选道路段（使用缓冲区扩大范围）
+        # 检查几何有效性
+        if pipe_geom is None or pipe_geom.is_empty:
+            skipped_invalid += 1
+            continue
+        
+        # 检查坐标是否有效
+        try:
+            bounds = pipe_geom.bounds
+            if any(not np.isfinite(b) for b in bounds):
+                skipped_invalid += 1
+                continue
+        except:
+            skipped_invalid += 1
+            continue
+        
+        # 获取管线ID（支持拆分后的管道段）
+        pipe_segment_id = row.get('pipe_segment_id')
+        original_pipe_id = row.get('original_pipe_id')
+        
+        if pipe_segment_id:
+            # 拆分后的管道段
+            pipe_id = pipe_segment_id
+        else:
+            # 原始管道
+            pipe_id = row.get('id') or row.get('ID') or row.get('pipe_id')
+            if pipe_id is None or str(pipe_id).strip() == '':
+                pipe_id = f"PIPE_{idx:06d}"
+            else:
+                pipe_id = str(pipe_id)
+        
+        # 计算管线主方向
+        pipe_dir = get_longest_segment_direction(pipe_geom)
+        
+        # 找候选道路
         pipe_buffer = pipe_geom.buffer(SEARCH_BUFFER)
         candidate_road_idx = list(road_sindex.query(pipe_buffer, predicate='intersects'))
         
         if candidate_road_idx:
-            # 找到候选道路，计算距离并找最近的
             candidate_roads = split_roads_gdf.iloc[candidate_road_idx].copy()
-            candidate_roads["distance_to_pipe"] = candidate_roads.geometry.distance(pipe_geom)
-            nearest_road = candidate_roads.sort_values("distance_to_pipe").iloc[0]
-            min_distance = nearest_road["distance_to_pipe"]
             sindex_match_count += 1
         else:
-            # 策略2：空间索引找不到候选，全局搜索最近的道路段（保证100%匹配）
             distances = split_roads_gdf.geometry.distance(pipe_geom)
-            nearest_idx = distances.idxmin()
-            nearest_road = split_roads_gdf.loc[nearest_idx]
-            min_distance = distances.min()
+            nearest_indices = distances.nsmallest(10).index.tolist()
+            candidate_roads = split_roads_gdf.loc[nearest_indices].copy()
             global_search_count += 1
         
-        # 统计距离较远的情况（仅作警告，不过滤）
-        if min_distance > MAX_MATCH_DISTANCE:
+        # 计算每条道路与管线的夹角
+        def calc_angle(road_geom):
+            road_dir = get_line_direction_vector(road_geom)
+            if pipe_dir is None or road_dir is None:
+                return 90
+            # 点积算夹角
+            dot = abs(pipe_dir[0]*road_dir[0] + pipe_dir[1]*road_dir[1])
+            dot = min(1, dot)
+            angle = np.arccos(dot) * 180 / np.pi
+            return angle
+        
+        candidate_roads["angle_to_pipe"] = candidate_roads.geometry.apply(calc_angle)
+        
+        # 计算距离
+        candidate_roads["distance_to_pipe"] = candidate_roads.geometry.distance(pipe_geom)
+        
+        # 判断是否有名道路
+        def is_named_road(name):
+            if pd.isna(name) or str(name).strip() == "" or "无名道路" in str(name):
+                return 0
+            return 1
+        
+        candidate_roads["is_named"] = candidate_roads["original_road_name"].apply(is_named_road)
+        
+        # ============ 核心选择逻辑 ============
+        # 第一步：只看平行的（夹角<30度）
+        parallel_roads = candidate_roads[candidate_roads["angle_to_pipe"] < PARALLEL_THRESHOLD].copy()
+        
+        if len(parallel_roads) > 0:
+            # 有平行道路，在里面选最近的（有名优先）
+            parallel_roads = parallel_roads.sort_values(
+                by=["distance_to_pipe", "is_named"],
+                ascending=[True, False]
+            )
+            best_road = parallel_roads.iloc[0]
+            parallel_chosen_count += 1
+        else:
+            # 没有平行道路，选最近的
+            candidate_roads_sorted = candidate_roads.sort_values("distance_to_pipe")
+            best_road = candidate_roads_sorted.iloc[0]
+        
+        nearest_road = candidate_roads.sort_values("distance_to_pipe").iloc[0]
+        
+        # 统计
+        if best_road["road_segment_id"] != nearest_road["road_segment_id"]:
+            if best_road["is_named"] > is_named_road(nearest_road["original_road_name"]):
+                named_chosen_count += 1
+        
+        final_distance = best_road["distance_to_pipe"]
+        final_angle = best_road["angle_to_pipe"]
+        if final_distance > MAX_MATCH_DISTANCE:
             far_distance_count += 1
         
-        # 关联道路段信息，组装匹配数据
-        matched_data = row.to_dict()
-        matched_data.update({
-            "matched_road_segment_id": nearest_road["road_segment_id"],  # 匹配的道路段唯一ID（核心关联字段）
-            "matched_original_road_name": nearest_road["original_road_name"],  # 匹配的原始道路名称
-            "matched_road_segment_name": nearest_road["segment_name"],  # 匹配的道路段语义化名称
-            "distance_to_road_m": min_distance,  # 管线段到道路段的距离（米）
-            "matched_start_node_id": nearest_road["start_node_id"],  # 匹配道路段的起点节点ID
-            "matched_end_node_id": nearest_road["end_node_id"]  # 匹配道路段的终点节点ID
-        })
+        # 计算管线长度
+        if isinstance(pipe_geom, MultiLineString):
+            pipe_length = sum(line.length for line in pipe_geom.geoms)
+        else:
+            pipe_length = pipe_geom.length
         
-        matched_pipeline_segments.append(matched_data)
+        matched_data = {
+            "geometry": pipe_geom,
+            "pipe_id": pipe_id,
+            "pipe_length_m": pipe_length,
+            "matched_road_segment_id": best_road["road_segment_id"],
+            "matched_original_road_name": best_road["original_road_name"],
+            "matched_road_segment_name": best_road["segment_name"],
+            "distance_to_road_m": final_distance,
+            "angle_to_road_deg": final_angle,
+            "matched_start_node_id": best_road["start_node_id"],
+            "matched_end_node_id": best_road["end_node_id"],
+            "matched_start_node_name": best_road["start_node_name"],
+            "matched_end_node_name": best_road["end_node_name"],
+            "matched_start_poi": best_road.get("start_poi", ""),
+            "matched_end_poi": best_road.get("end_poi", ""),
+            "matched_start_poi_called": best_road.get("start_poi_called", "否"),
+            "matched_end_poi_called": best_road.get("end_poi_called", "否")
+        }
+        
+        matched_pipelines.append(matched_data)
 
-    # 生成匹配后的管线段数据集
-    matched_pipes_gdf = gpd.GeoDataFrame(matched_pipeline_segments, crs=split_pipes_gdf.crs)
+    matched_pipes_gdf = gpd.GeoDataFrame(matched_pipelines, crs=pipes_gdf.crs)
 
-    # 输出详细匹配统计信息
-    match_rate = (len(matched_pipes_gdf) / len(split_pipes_gdf)) * 100 if len(split_pipes_gdf) > 0 else 0
-    print(f"\n  📊 匹配统计（100%强制匹配）：")
-    print(f"    - 总10m管线段数：{len(split_pipes_gdf):,} 个")
-    print(f"    - 匹配成功数：{len(matched_pipes_gdf):,} 个 ✅")
-    print(f"    - 匹配率：{match_rate:.1f}% {'✅' if match_rate == 100 else '⚠️'}")
-    print(f"\n  📊 匹配方式统计：")
-    print(f"    - 空间索引匹配：{sindex_match_count:,} 个 ({sindex_match_count/len(split_pipes_gdf)*100:.1f}%)")
-    print(f"    - 全局搜索匹配：{global_search_count:,} 个 ({global_search_count/len(split_pipes_gdf)*100:.1f}%)")
-    
-    if len(matched_pipes_gdf) > 0:
-        print(f"\n  📊 距离统计：")
-        print(f"    - 平均匹配距离：{matched_pipes_gdf['distance_to_road_m'].mean():.2f} 米")
-        print(f"    - 最大匹配距离：{matched_pipes_gdf['distance_to_road_m'].max():.2f} 米")
-        print(f"    - 最小匹配距离：{matched_pipes_gdf['distance_to_road_m'].min():.2f} 米")
-        
-        # 距离分布统计
-        dist_0_10 = len(matched_pipes_gdf[matched_pipes_gdf['distance_to_road_m'] <= 10])
-        dist_10_20 = len(matched_pipes_gdf[(matched_pipes_gdf['distance_to_road_m'] > 10) & (matched_pipes_gdf['distance_to_road_m'] <= 20)])
-        dist_20_50 = len(matched_pipes_gdf[(matched_pipes_gdf['distance_to_road_m'] > 20) & (matched_pipes_gdf['distance_to_road_m'] <= 50)])
-        dist_50_100 = len(matched_pipes_gdf[(matched_pipes_gdf['distance_to_road_m'] > 50) & (matched_pipes_gdf['distance_to_road_m'] <= 100)])
-        dist_100_plus = len(matched_pipes_gdf[matched_pipes_gdf['distance_to_road_m'] > 100])
-        
-        print(f"\n  📊 距离分布：")
-        print(f"    - 0-10米：{dist_0_10:,} 个 ({dist_0_10/len(matched_pipes_gdf)*100:.1f}%) ✅ 紧贴道路")
-        print(f"    - 10-20米：{dist_10_20:,} 个 ({dist_10_20/len(matched_pipes_gdf)*100:.1f}%) ✅ 靠近道路")
-        print(f"    - 20-50米：{dist_20_50:,} 个 ({dist_20_50/len(matched_pipes_gdf)*100:.1f}%) ⚠️ 距离较远")
-        if dist_50_100 > 0:
-            print(f"    - 50-100米：{dist_50_100:,} 个 ({dist_50_100/len(matched_pipes_gdf)*100:.1f}%) ⚠️ 距离很远")
-        if dist_100_plus > 0:
-            print(f"    - >100米：{dist_100_plus:,} 个 ({dist_100_plus/len(matched_pipes_gdf)*100:.1f}%) ⚠️⚠️ 极远距离")
-        
-        # 警告信息
-        if far_distance_count > 0:
-            print(f"\n  ⚠️  注意：{far_distance_count:,} 个管线段距离道路 >{MAX_MATCH_DISTANCE}米")
-            print(f"     这些管线段仍然被匹配，但距离较远，建议检查数据")
-    
-    print(f"  ✅ 步骤4完成：管线-道路100%匹配成功")
+    print(f"\n  📊 匹配统计：")
+    print(f"    - 总管线数：{len(pipes_gdf):,} 条")
+    if skipped_invalid > 0:
+        print(f"    - 跳过无效几何：{skipped_invalid:,} 条")
+    print(f"    - 成功匹配：{len(matched_pipelines):,} 条")
+    print(f"    - 空间索引匹配：{sindex_match_count:,} 条")
+    print(f"    - 全局搜索匹配：{global_search_count:,} 条")
+    print(f"    - 因平行优先改变匹配：{parallel_chosen_count:,} 条")
+    print(f"    - 因有名优先改变匹配：{named_chosen_count:,} 条")
+    if far_distance_count > 0:
+        print(f"    - 距离>{MAX_MATCH_DISTANCE}米：{far_distance_count:,} 条")
+    print(f"  ✅ 步骤3完成")
 
     return matched_pipes_gdf
 
 
 def generate_risk_units_by_pipe_road(matched_pipes_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    核心步骤：按「原始管道ID + 匹配道路段ID」生成风险单元
-    功能逻辑：同一根原始管道中，所有匹配到同一段道路的10m管线段 → 合并为一个风险单元
-    功能细节：
-    - 合并同一单元内的所有10m管线段几何（生成MultiLineString）
-    - 统计单元内管线段数量、总长度等核心信息
-    - 语义化命名风险单元（如“PIPE_000001_ROAD_SEG_000001_风险单元”）
-    - 保留核心关联ID，便于追溯
+    生成风险评估单元
+    逻辑：匹配到同一路段的所有管线 → 合并为一个风险单元
     """
     print("\n" + "=" * 80)
-    print("步骤5：生成风险评估单元（原始管道ID + 道路段ID）")
+    print("步骤4：生成风险评估单元")
     print("=" * 80)
 
-    # 1. 按核心关联字段分组：原始管道ID + 匹配道路段ID
-    group_key = ["original_pipe_id", "matched_road_segment_id"]
+    # 定义几何验证函数
+    def is_geom_valid(geom):
+        """检查几何是否有效（无NaN、无穷大）"""
+        if geom is None or geom.is_empty:
+            return False
+        try:
+            bounds = geom.bounds
+            if any(b is None or not np.isfinite(b) for b in bounds):
+                return False
+            return True
+        except:
+            return False
+
+    # 过滤无效几何
+    valid_mask = matched_pipes_gdf.geometry.apply(is_geom_valid)
+    invalid_count = (~valid_mask).sum()
+    if invalid_count > 0:
+        print(f"  ⚠️ 过滤 {invalid_count} 条无效几何的管线")
+        matched_pipes_gdf = matched_pipes_gdf[valid_mask].copy()
+
+    # 按道路段分组（同一道路段的所有管线合并）
+    group_key = ["matched_road_segment_id"]
     grouped = matched_pipes_gdf.groupby(group_key)
-    risk_units = []  # 存储风险单元数据
-    risk_unit_id_counter = 1  # 风险单元唯一ID计数器
+    risk_units = []
+    risk_unit_id_counter = 1
+    skipped_count = 0
 
     print(f"  正在生成风险单元（共 {len(grouped)} 个分组）...")
-    for (original_pipe_id, road_segment_id), group in grouped:
-        # 合并当前分组内的所有10m管线段几何（生成MultiLineString，若只有1段则为LineString）
-        merged_geom = unary_union(group["geometry"])
-        
-        # 统计当前风险单元的核心信息
-        total_pipe_segments = len(group)  # 单元内10m管线段数量
-        total_pipe_length = group["segment_length_m"].sum()  # 单元内管线总长度（米）
-        avg_distance_to_road = group["distance_to_road_m"].mean()  # 平均距离道路长度（米）
-        max_distance_to_road = group["distance_to_road_m"].max()  # 最大距离道路长度（米）
-        # 获取关联的道路名称和道路段名称（取分组内第一条数据的值，同一分组内一致）
-        road_name = group["matched_original_road_name"].iloc[0]
-        road_segment_name = group["matched_road_segment_name"].iloc[0]
-        # 获取关联的原始管道ID列表（同一分组内只有一个原始管道ID）
-        original_pipe_ids = group["original_pipe_id"].unique()
-        # 获取单元内所有10m管线段的ID（用分号分隔）
-        pipe_segment_ids = ";".join(group["pipe_segment_id"].tolist())
+    for road_segment_id, group in grouped:
+        try:
+            # 再次过滤组内无效几何
+            valid_geoms = [g for g in group["geometry"] if is_geom_valid(g)]
+            if not valid_geoms:
+                skipped_count += 1
+                continue
+            
+            merged_geom = unary_union(valid_geoms)
+            
+            # 尝试修复几何
+            if not merged_geom.is_valid:
+                merged_geom = make_valid(merged_geom)
+            
+            # 检查合并后的几何是否有效
+            if not is_geom_valid(merged_geom):
+                skipped_count += 1
+                continue
+            
+            total_pipe_count = len(group)
+            total_pipe_length = group["pipe_length_m"].sum()
+            avg_distance_to_road = group["distance_to_road_m"].mean()
+            max_distance_to_road = group["distance_to_road_m"].max()
+            avg_angle_to_road = group["angle_to_road_deg"].mean() if "angle_to_road_deg" in group.columns else 0
+            
+            road_name = group["matched_original_road_name"].iloc[0]
+            road_segment_name = group["matched_road_segment_name"].iloc[0]
+            
+            # 获取POI信息
+            start_poi = group["matched_start_poi"].iloc[0] if "matched_start_poi" in group.columns else ""
+            end_poi = group["matched_end_poi"].iloc[0] if "matched_end_poi" in group.columns else ""
+            start_poi_called = group["matched_start_poi_called"].iloc[0] if "matched_start_poi_called" in group.columns else "否"
+            end_poi_called = group["matched_end_poi_called"].iloc[0] if "matched_end_poi_called" in group.columns else "否"
+            
+            # 判断是否有POI信息
+            has_poi = "是" if (start_poi != "" or end_poi != "") else "否"
+            
+            # 管线ID列表
+            pipe_ids = ";".join(group["pipe_id"].unique().tolist())
 
-        # 2. 语义化命名风险单元（清晰体现核心关联关系）
-        risk_unit_name = f"PIPE_{original_pipe_id}_ROAD_{road_segment_id}_风险单元"
+            # 风险单元命名：路段名称
+            risk_unit_name = f"{road_segment_name}_风险单元"
 
-        # 3. 组装风险单元数据
-        risk_units.append({
-            "geometry": merged_geom,  # 单元几何（合并后的线/多线）
-            "risk_unit_id": f"RISK_UNIT_{risk_unit_id_counter:06d}",  # 风险单元唯一ID
-            "risk_unit_name": risk_unit_name,  # 语义化名称
-            "original_pipe_id": original_pipe_id,  # 关联原始管道ID
-            "matched_road_segment_id": road_segment_id,  # 关联道路段ID
-            "matched_road_name": road_name,  # 关联道路名称
-            "matched_road_segment_name": road_segment_name,  # 关联道路段名称
-            "total_pipe_segments": total_pipe_segments,  # 单元内10m管线段数量
-            "total_pipe_length_m": total_pipe_length,  # 单元内管线总长度（米）
-            "avg_distance_to_road_m": avg_distance_to_road,  # 平均距离道路（米）
-            "max_distance_to_road_m": max_distance_to_road,  # 最大距离道路（米）
-            "pipe_segment_ids": pipe_segment_ids,  # 单元内所有10m管线段ID（分号分隔）
-            "original_pipe_count": len(original_pipe_ids)  # 关联原始管道数量（固定为1）
-        })
-        risk_unit_id_counter += 1
+            risk_units.append({
+                "geometry": merged_geom,
+                "risk_unit_id": f"RISK_UNIT_{risk_unit_id_counter:06d}",
+                "risk_unit_name": risk_unit_name,
+                "matched_road_segment_id": road_segment_id,
+                "matched_road_name": road_name,
+                "matched_road_segment_name": road_segment_name,
+                "start_poi": start_poi,
+                "end_poi": end_poi,
+                "has_poi": has_poi,
+                "start_poi_called": start_poi_called,
+                "end_poi_called": end_poi_called,
+                "total_pipe_count": total_pipe_count,
+                "total_pipe_length_m": total_pipe_length,
+                "avg_distance_to_road_m": avg_distance_to_road,
+                "max_distance_to_road_m": max_distance_to_road,
+                "avg_angle_to_road_deg": avg_angle_to_road,
+                "pipe_ids": pipe_ids[:500] if len(pipe_ids) > 500 else pipe_ids
+            })
+            risk_unit_id_counter += 1
+        except Exception as e:
+            skipped_count += 1
+            continue
 
-    # 生成风险单元数据集
     risk_units_gdf = gpd.GeoDataFrame(risk_units, crs=matched_pipes_gdf.crs)
 
-    # 输出风险单元统计信息
     print(f"\n  📊 风险单元统计：")
     print(f"    - 风险单元总数：{len(risk_units_gdf):,} 个")
-    print(f"    - 平均每个单元包含10m管线段数：{risk_units_gdf['total_pipe_segments'].mean():.1f} 段")
-    print(f"    - 平均每个单元管线总长度：{risk_units_gdf['total_pipe_length_m'].mean():.2f} 米")
-    print(f"  ✅ 步骤5完成：风险评估单元生成成功")
+    if skipped_count > 0:
+        print(f"    - 跳过无效分组：{skipped_count} 个")
+    if len(risk_units_gdf) > 0:
+        print(f"    - 平均每个单元管线数：{risk_units_gdf['total_pipe_count'].mean():.1f} 条")
+        print(f"    - 平均管线长度：{risk_units_gdf['total_pipe_length_m'].mean():.1f} 米")
+    
+    # 显示示例
+    if len(risk_units_gdf) > 0:
+        print(f"\n  📋 风险单元命名示例（前3条）：")
+        for i, row in risk_units_gdf.head(3).iterrows():
+            print(f"    {i+1}. {row['risk_unit_name'][:80]}")
+    
+    print(f"  ✅ 步骤4完成")
 
     return risk_units_gdf
 
 
 def main():
-    """主函数：串联所有步骤，统一执行流程、保存结果"""
+    """主函数"""
     print("=" * 80)
-    print("风险评估单元划分工具（增强诊断版）")
-    print("核心逻辑：原始管道ID + 拆分后道路段ID → 风险单元")
+    print("风险评估单元划分工具（管道拆分+平行优先版）")
     print("=" * 80)
     
-    # 显示当前配置参数
     print("\n📋 当前配置参数：")
-    print(f"  - 管线拆分长度：{PIPELINE_SPLIT_LENGTH} 米")
-    print(f"  - 节点合并容差：{NODE_TOLERANCE} 米")
-    print(f"  - 最大匹配距离：{MAX_MATCH_DISTANCE} 米 ⚠️ 重要参数")
-    print(f"  - 搜索缓冲区：{SEARCH_BUFFER} 米 ⚠️ 重要参数")
-    print(f"  - 投影坐标系：{PROJECTED_CRS}")
-    print(f"\n💡 如果匹配率低，可以调整以下参数：")
-    print(f"  - 增大 MAX_MATCH_DISTANCE（允许更远的管线-道路匹配）")
-    print(f"  - 增大 SEARCH_BUFFER（扩大搜索范围）")
+    print(f"  - 节点合并容差：{NODE_MERGE_TOLERANCE} 米")
+    print(f"  - 弯折点判断角度：{ANGLE_THRESHOLD} 度")
+    print(f"  - 平行阈值：{PARALLEL_THRESHOLD} 度（夹角小于此值才算平行）")
+    print(f"  - 匹配逻辑：先筛平行 → 再选最近")
+    print(f"\n📋 高德API配置：")
+    print(f"  - 启用POI命名：{USE_POI_NAMING}")
+    print(f"  - POI搜索半径：{POI_SEARCH_RADII} 米（最大200m）")
+    print(f"  - 最大调用次数：{MAX_POI_CALLS} 次")
+    print(f"  - API Key：{AMAP_API_KEY[:8]}...（已隐藏）")
 
-    # 1. 初始化输出目录（不存在则创建）
     output_dir = Path(OUTPUT_DIR)
     output_dir.mkdir(exist_ok=True)
-    print(f"\n📁 输出目录：{output_dir.absolute()}")
 
     try:
-        # 2. 加载输入数据（道路+管线）
-        print("\n" + "=" * 80)
-        print("加载输入数据")
-        print("=" * 80)
+        # 加载数据
         roads_gdf = load_data(INPUT_ROAD_SHP)
         pipes_gdf = load_data(INPUT_PIPELINE_SHP)
         
-        # 诊断：输出道路数据的所有字段名
+        # 转换坐标系
         print("\n" + "=" * 80)
-        print("数据字段诊断")
+        print("转换为投影坐标系")
         print("=" * 80)
-        print(f"  道路数据字段列表（共 {len(roads_gdf.columns)} 个字段）：")
-        for i, col in enumerate(roads_gdf.columns, 1):
-            # 显示字段名和前3个非空值的示例
-            non_null_values = roads_gdf[col].dropna().head(3).tolist()
-            if non_null_values:
-                print(f"    {i:2d}. {col:20s} → 示例: {non_null_values}")
-            else:
-                print(f"    {i:2d}. {col:20s} → (全部为空)")
-        
-        # 尝试识别可能的道路名称字段
-        possible_name_fields = [col for col in roads_gdf.columns if any(
-            keyword in col.upper() for keyword in ['NAME', 'ROAD', '路', 'STREET', '街']
-        )]
-        if possible_name_fields:
-            print(f"\n  🔍 可能包含道路名称的字段: {', '.join(possible_name_fields)}")
-        else:
-            print(f"\n  ⚠️  警告：未找到明显的道路名称字段")
-        
-        print(f"\n  管线数据字段列表（共 {len(pipes_gdf.columns)} 个字段）：")
-        for i, col in enumerate(pipes_gdf.columns[:10], 1):  # 只显示前10个
-            non_null_values = pipes_gdf[col].dropna().head(3).tolist()
-            if non_null_values:
-                print(f"    {i:2d}. {col:20s} → 示例: {non_null_values}")
-            else:
-                print(f"    {i:2d}. {col:20s} → (全部为空)")
-        if len(pipes_gdf.columns) > 10:
-            print(f"    ... 还有 {len(pipes_gdf.columns) - 10} 个字段未显示")
-
-        # 3. 转换为投影坐标系（单位：米），确保拆分按实际距离计算
-        print("\n" + "=" * 80)
-        print("转换为投影坐标系（单位：米）")
-        print("=" * 80)
-        # 先将道路和管线转为投影坐标系（单位米）
-        print(f"  正在将道路数据从 {roads_gdf.crs} 转为 {PROJECTED_CRS}（单位：米）...")
         roads_proj_gdf = roads_gdf.to_crs(PROJECTED_CRS)
-        print(f"  正在将管线数据从 {pipes_gdf.crs} 转为 {PROJECTED_CRS}（单位：米）...")
         pipes_proj_gdf = pipes_gdf.to_crs(PROJECTED_CRS)
-        print(f"  ✅ 坐标系转换完成，当前单位：米")
+        print(f"  ✅ 坐标系转换完成")
 
-        # 4. 核心流程执行（使用投影坐标系数据，确保单位是米）
-        nodes_gdf = extract_valid_intersections(roads_proj_gdf)  # 步骤1：提取有效节点
-        split_roads_gdf = split_roads_by_valid_nodes(roads_proj_gdf, nodes_gdf)  # 步骤2：拆分道路
-        split_pipes_gdf = split_pipelines_by_10m(pipes_proj_gdf)  # 步骤3：10m拆分管线（此时单位是米）
-        matched_pipes_gdf = match_pipelines_to_road_segments(split_pipes_gdf, split_roads_gdf)  # 步骤4：匹配
-        risk_units_gdf = generate_risk_units_by_pipe_road(matched_pipes_gdf)  # 步骤5：生成风险单元
-
-        # 5. 将结果转回经纬度坐标系（可选，方便QGIS/ArcGIS显示）
+        # ==================== 核心流程 ====================
+        # 步骤1: 提取节点
+        nodes_gdf = extract_valid_intersections(roads_proj_gdf)
+        
+        # 步骤2: 拆分道路
+        split_roads_gdf = split_roads_by_valid_nodes(roads_proj_gdf, nodes_gdf)
+        
+        # 步骤2.5: 拆分管道（按管线交点和端点）
+        split_pipes_gdf, pipe_nodes_gdf = split_pipelines(pipes_proj_gdf)
+        
+        # 步骤3: 匹配管线段和道路段（平行优先）
+        matched_pipes_gdf = match_pipelines_to_road_segments(split_pipes_gdf, split_roads_gdf)
+        
+        # 步骤3.5: 收集管线相关的节点ID，只对这些节点调用POI
         print("\n" + "=" * 80)
-        print("将结果转回经纬度坐标系（EPSG:4326）")
+        print("步骤3.5：识别管线相关节点")
+        print("=" * 80)
+        
+        # 从匹配结果中提取所有涉及的节点ID
+        pipeline_related_node_ids = set()
+        pipeline_related_node_ids.update(matched_pipes_gdf["matched_start_node_id"].unique())
+        pipeline_related_node_ids.update(matched_pipes_gdf["matched_end_node_id"].unique())
+        
+        print(f"  - 管线相关的节点数：{len(pipeline_related_node_ids):,} 个")
+        print(f"  - 总节点数：{len(nodes_gdf):,} 个")
+        print(f"  - 过滤比例：{(1 - len(pipeline_related_node_ids)/len(nodes_gdf))*100:.1f}% 的节点被跳过")
+        
+        # 只对管线相关节点调用POI
+        nodes_gdf = enhance_nodes_with_poi(nodes_gdf, target_node_ids=pipeline_related_node_ids)
+        
+        # 步骤3.6: 更新道路段和匹配结果的名称
+        print("\n" + "=" * 80)
+        print("步骤3.6：更新名称（含POI）")
+        print("=" * 80)
+        
+        # 构建节点ID到新名称的映射
+        node_name_map = dict(zip(nodes_gdf["node_id"], nodes_gdf["node_name"]))
+        node_poi_map = dict(zip(nodes_gdf["node_id"], nodes_gdf["poi_name"]))
+        node_poi_called_map = dict(zip(nodes_gdf["node_id"], nodes_gdf["poi_called"]))
+        
+        # 更新道路段的节点名称
+        split_roads_gdf["start_node_name"] = split_roads_gdf["start_node_id"].map(node_name_map)
+        split_roads_gdf["end_node_name"] = split_roads_gdf["end_node_id"].map(node_name_map)
+        split_roads_gdf["start_poi"] = split_roads_gdf["start_node_id"].map(node_poi_map).fillna("")
+        split_roads_gdf["end_poi"] = split_roads_gdf["end_node_id"].map(node_poi_map).fillna("")
+        split_roads_gdf["start_poi_called"] = split_roads_gdf["start_node_id"].map(node_poi_called_map).fillna("否")
+        split_roads_gdf["end_poi_called"] = split_roads_gdf["end_node_id"].map(node_poi_called_map).fillna("否")
+        
+        split_roads_gdf["segment_name"] = split_roads_gdf.apply(
+            lambda r: f"{r['start_node_name']}到{r['end_node_name']}", axis=1
+        )
+        print(f"  ✅ 道路段名称已更新")
+        
+        # 更新匹配结果的名称
+        matched_pipes_gdf["matched_start_node_name"] = matched_pipes_gdf["matched_start_node_id"].map(node_name_map)
+        matched_pipes_gdf["matched_end_node_name"] = matched_pipes_gdf["matched_end_node_id"].map(node_name_map)
+        matched_pipes_gdf["matched_start_poi"] = matched_pipes_gdf["matched_start_node_id"].map(node_poi_map).fillna("")
+        matched_pipes_gdf["matched_end_poi"] = matched_pipes_gdf["matched_end_node_id"].map(node_poi_map).fillna("")
+        matched_pipes_gdf["matched_start_poi_called"] = matched_pipes_gdf["matched_start_node_id"].map(node_poi_called_map).fillna("否")
+        matched_pipes_gdf["matched_end_poi_called"] = matched_pipes_gdf["matched_end_node_id"].map(node_poi_called_map).fillna("否")
+        
+        matched_pipes_gdf["matched_road_segment_name"] = matched_pipes_gdf.apply(
+            lambda r: f"{r['matched_start_node_name']}到{r['matched_end_node_name']}", axis=1
+        )
+        print(f"  ✅ 匹配结果名称已更新")
+        
+        # 步骤4: 生成风险单元
+        risk_units_gdf = generate_risk_units_by_pipe_road(matched_pipes_gdf)
+
+        # 转回经纬度
+        print("\n" + "=" * 80)
+        print("保存结果")
         print("=" * 80)
         nodes_gdf = nodes_gdf.to_crs("EPSG:4326")
         split_roads_gdf = split_roads_gdf.to_crs("EPSG:4326")
-        split_pipes_gdf = split_pipes_gdf.to_crs("EPSG:4326")
         matched_pipes_gdf = matched_pipes_gdf.to_crs("EPSG:4326")
         risk_units_gdf = risk_units_gdf.to_crs("EPSG:4326")
-        print(f"  ✅ 坐标系转换完成")
         
-        # 保存节点结果
-        nodes_output = output_dir / OUTPUT_INTERSECTIONS
-        nodes_gdf.to_file(nodes_output, encoding='utf-8')
-        print(f"  ✅ 已保存：{nodes_output.name}")
+        if len(risk_units_gdf) > 0:
+            risk_units_gdf["center_lon"] = risk_units_gdf.geometry.centroid.x
+            risk_units_gdf["center_lat"] = risk_units_gdf.geometry.centroid.y
         
-        # 保存拆分后道路段结果
-        roads_output = output_dir / OUTPUT_SPLIT_ROADS
-        split_roads_gdf.to_file(roads_output, encoding='utf-8')
-        print(f"  ✅ 已保存：{roads_output.name}")
+        # 保存SHP
+        nodes_gdf.to_file(output_dir / OUTPUT_INTERSECTIONS, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_INTERSECTIONS}")
         
-        # 保存10m拆分管线结果
-        pipes_output = output_dir / OUTPUT_SPLIT_PIPELINES
-        split_pipes_gdf.to_file(pipes_output, encoding='utf-8')
-        print(f"  ✅ 已保存：{pipes_output.name}")
+        split_roads_gdf.to_file(output_dir / OUTPUT_SPLIT_ROADS, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_SPLIT_ROADS}")
         
-        # 保存管线-道路匹配结果
-        matched_output = output_dir / OUTPUT_MATCHED_PIPELINES
-        matched_pipes_gdf.to_file(matched_output, encoding='utf-8')
-        print(f"  ✅ 已保存：{matched_output.name}")
+        # 保存拆分后的管线段
+        split_pipes_gdf.to_file(output_dir / OUTPUT_SPLIT_PIPES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_SPLIT_PIPES}")
         
-        # 保存风险单元结果
-        risk_units_output = output_dir / OUTPUT_RISK_UNITS
-        risk_units_gdf.to_file(risk_units_output, encoding='utf-8')
-        print(f"  ✅ 已保存：{risk_units_output.name}")
+        # 保存管线节点（交点和端点）
+        if len(pipe_nodes_gdf) > 0:
+            pipe_nodes_gdf.to_file(output_dir / OUTPUT_PIPE_NODES, encoding='utf-8')
+            print(f"  ✅ 已保存：{OUTPUT_PIPE_NODES}")
+        
+        # 保存管线匹配结果前过滤无效几何
+        def is_valid_geom_simple(geom):
+            if geom is None or geom.is_empty:
+                return False
+            try:
+                bounds = geom.bounds
+                return all(np.isfinite(b) for b in bounds)
+            except:
+                return False
+        
+        valid_pipe_mask = matched_pipes_gdf.geometry.apply(is_valid_geom_simple)
+        invalid_pipe_save = (~valid_pipe_mask).sum()
+        if invalid_pipe_save > 0:
+            print(f"  ⚠️ 保存前过滤 {invalid_pipe_save} 条无效管线")
+            matched_pipes_gdf = matched_pipes_gdf[valid_pipe_mask].copy()
+        
+        matched_pipes_gdf.to_file(output_dir / OUTPUT_MATCHED_PIPELINES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_MATCHED_PIPELINES}")
+        
+        # 保存风险单元前过滤无效几何
+        def is_valid_geometry(geom):
+            """彻底检查几何是否有效"""
+            if geom is None or geom.is_empty:
+                return False
+            try:
+                # 方法1：检查bounds
+                bounds = geom.bounds
+                if any(b is None or not np.isfinite(b) for b in bounds):
+                    return False
+                
+                # 方法2：检查WKT是否包含nan或inf
+                wkt = geom.wkt
+                if 'nan' in wkt.lower() or 'inf' in wkt.lower():
+                    return False
+                
+                # 方法3：尝试计算centroid，如果失败说明有问题
+                centroid = geom.centroid
+                if not np.isfinite(centroid.x) or not np.isfinite(centroid.y):
+                    return False
+                
+                return True
+            except Exception as e:
+                return False
+        
+        valid_risk_mask = risk_units_gdf.geometry.apply(is_valid_geometry)
+        invalid_risk_count = (~valid_risk_mask).sum()
+        if invalid_risk_count > 0:
+            print(f"  ⚠️ 过滤 {invalid_risk_count} 个无效几何的风险单元")
+            risk_units_gdf = risk_units_gdf[valid_risk_mask].copy()
+            risk_units_gdf = risk_units_gdf.reset_index(drop=True)
+            # 重新计算center_lon/lat
+            if len(risk_units_gdf) > 0:
+                risk_units_gdf["center_lon"] = risk_units_gdf.geometry.centroid.x
+                risk_units_gdf["center_lat"] = risk_units_gdf.geometry.centroid.y
+        
+        risk_units_gdf.to_file(output_dir / OUTPUT_RISK_UNITS, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_RISK_UNITS}")
 
-        # 6. 额外导出：管道-道路关联表（CSV格式，Excel可直接打开）
-        csv_output = output_dir / OUTPUT_RELATION_CSV
-        # 选择核心关联字段，便于核对
+        # 保存CSV - 管道道路关联表
         relation_columns = [
-            "pipe_segment_id", "original_pipe_id", "segment_seq", "segment_length_m",
+            "pipe_id", "pipe_length_m",
             "matched_road_segment_id", "matched_original_road_name", "matched_road_segment_name",
-            "distance_to_road_m"
+            "distance_to_road_m", "angle_to_road_deg"
         ]
+        relation_columns = [c for c in relation_columns if c in matched_pipes_gdf.columns]
         relation_df = matched_pipes_gdf[relation_columns].copy()
-        # 保存CSV（编码UTF-8-SIG，确保中文正常显示）
-        relation_df.to_csv(csv_output, index=False, encoding='utf-8-sig')
-        print(f"  ✅ 已保存：{csv_output.name}（Excel可直接打开）")
+        relation_df.to_csv(output_dir / OUTPUT_RELATION_CSV, index=False, encoding='utf-8-sig')
+        print(f"  ✅ 已保存：{OUTPUT_RELATION_CSV}")
 
-        # 7. 输出最终总结
+        # 风险单元详细表（包含POI信息）
+        risk_export_columns = [
+            "risk_unit_id", "risk_unit_name", 
+            "pipe_ids", "matched_road_segment_id", 
+            "matched_road_name", "matched_road_segment_name",
+            "start_poi", "end_poi", "has_poi", "start_poi_called", "end_poi_called",
+            "total_pipe_count", "total_pipe_length_m", 
+            "avg_distance_to_road_m", "max_distance_to_road_m", "avg_angle_to_road_deg",
+            "center_lon", "center_lat"
+        ]
+        risk_export_columns = [c for c in risk_export_columns if c in risk_units_gdf.columns]
+        risk_export_df = risk_units_gdf[risk_export_columns].copy()
+        
+        column_rename = {
+            "risk_unit_id": "风险单元ID",
+            "risk_unit_name": "风险单元名称",
+            "pipe_ids": "管道ID列表",
+            "matched_road_segment_id": "道路段ID",
+            "matched_road_name": "道路名称",
+            "matched_road_segment_name": "路段位置描述",
+            "start_poi": "起点POI",
+            "end_poi": "终点POI",
+            "has_poi": "是否有POI",
+            "start_poi_called": "起点POI是否调用API",
+            "end_poi_called": "终点POI是否调用API",
+            "total_pipe_count": "包含管线数",
+            "total_pipe_length_m": "管线总长度(米)",
+            "avg_distance_to_road_m": "平均距道路(米)",
+            "max_distance_to_road_m": "最大距道路(米)",
+            "avg_angle_to_road_deg": "平均夹角(度)",
+            "center_lon": "中心经度",
+            "center_lat": "中心纬度"
+        }
+        risk_export_df = risk_export_df.rename(columns=column_rename)
+        risk_export_df.to_csv(output_dir / OUTPUT_RISK_UNIT_EXCEL, index=False, encoding='utf-8-sig')
+        print(f"  ✅ 已保存：{OUTPUT_RISK_UNIT_EXCEL}")
+
         print("\n" + "=" * 80)
         print("🎉 全部步骤执行完成！")
         print("=" * 80)
-        print(f"\n📋 生成文件清单（保存至：{output_dir.absolute()}）：")
-        print(f"  1. {OUTPUT_INTERSECTIONS} → 有效节点（交叉点+端点，带语义化名称）")
-        print(f"  2. {OUTPUT_SPLIT_ROADS} → 拆分后道路段（带唯一ID和语义化名称）")
-        print(f"  3. {OUTPUT_SPLIT_PIPELINES} → 10m拆分管线段（带原始管道ID和分段序号）")
-        print(f"  4. {OUTPUT_MATCHED_PIPELINES} → 管线-道路匹配结果（带匹配距离）")
-        print(f"  5. {OUTPUT_RISK_UNITS} → 风险评估单元（按管道ID+道路段ID分组）")
-        print(f"  6. {OUTPUT_RELATION_CSV} → 管道-道路关联表（Excel可直接打开，便于核对）")
-        print("\n💡 核心查看建议：")
-        print(f"  - 风险单元核心信息：打开 {OUTPUT_RISK_UNITS}，查看属性表中的 risk_unit_name、original_pipe_id、matched_road_segment_id")
-        print(f"  - 管道-道路关联核对：用Excel打开 {OUTPUT_RELATION_CSV}，直接查看每个10m管线段的匹配关系")
+        
+        # POI统计
+        if USE_POI_NAMING:
+            has_poi_count = len(risk_units_gdf[risk_units_gdf["has_poi"] == "是"])
+            print(f"\n📊 POI覆盖统计：")
+            print(f"  - 总风险单元数：{len(risk_units_gdf):,} 个")
+            print(f"  - 有POI信息的单元：{has_poi_count:,} 个 ({has_poi_count/len(risk_units_gdf)*100:.1f}%)")
+            print(f"  - 无POI信息的单元：{len(risk_units_gdf) - has_poi_count:,} 个")
 
     except Exception as e:
-        # 捕获异常，输出详细错误信息，便于排查
-        print(f"\n" + "=" * 80)
-        print("❌ 程序执行失败！错误信息如下：")
-        print("=" * 80)
-        print(f"错误类型：{type(e).__name__}")
-        print(f"错误详情：{str(e)}")
-        print("\n💡 排查建议：")
-        print(f"  1. 检查输入文件路径是否正确（尤其是空格、特殊字符）")
-        print(f"  2. 检查输入文件是否损坏（可用QGIS打开验证）")
-        print(f"  3. 检查是否安装所有依赖库（执行：pip install geopandas pandas shapely numpy）")
-        # 抛出异常，便于开发者调试
+        print(f"\n❌ 程序执行失败：{str(e)}")
         import traceback
         traceback.print_exc()
 
 
-# 程序入口：确保只有直接运行脚本时才执行main函数
 if __name__ == "__main__":
     main()
