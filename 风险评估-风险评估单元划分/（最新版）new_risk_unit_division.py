@@ -3338,12 +3338,88 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
     </div>
 
     <script>
-        // 初始化地图
-        var map = L.map('map').setView([{center_lat}, {center_lon}], 14);
+        // WGS84转GCJ-02坐标转换（解决高德地图偏移问题）
+        var PI = 3.1415926535897932384626;
+        var a = 6378245.0;  // 长半轴
+        var ee = 0.00669342162296594323;  // 扁率
 
-        // 底图
-        L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-            attribution: '© OpenStreetMap'
+        function outOfChina(lng, lat) {{
+            return (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271);
+        }}
+
+        function transformLat(x, y) {{
+            var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+            ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
+            ret += (20.0 * Math.sin(y * PI) + 40.0 * Math.sin(y / 3.0 * PI)) * 2.0 / 3.0;
+            ret += (160.0 * Math.sin(y / 12.0 * PI) + 320 * Math.sin(y * PI / 30.0)) * 2.0 / 3.0;
+            return ret;
+        }}
+
+        function transformLng(x, y) {{
+            var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+            ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
+            ret += (20.0 * Math.sin(x * PI) + 40.0 * Math.sin(x / 3.0 * PI)) * 2.0 / 3.0;
+            ret += (150.0 * Math.sin(x / 12.0 * PI) + 300.0 * Math.sin(x / 30.0 * PI)) * 2.0 / 3.0;
+            return ret;
+        }}
+
+        function wgs84ToGcj02(lng, lat) {{
+            if (outOfChina(lng, lat)) return [lng, lat];
+            var dLat = transformLat(lng - 105.0, lat - 35.0);
+            var dLng = transformLng(lng - 105.0, lat - 35.0);
+            var radLat = lat / 180.0 * PI;
+            var magic = Math.sin(radLat);
+            magic = 1 - ee * magic * magic;
+            var sqrtMagic = Math.sqrt(magic);
+            dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * PI);
+            dLng = (dLng * 180.0) / (a / sqrtMagic * Math.cos(radLat) * PI);
+            return [lng + dLng, lat + dLat];
+        }}
+
+        // 转换GeoJSON坐标
+        function convertGeoJSON(geojson) {{
+            if (!geojson || !geojson.features) return geojson;
+            geojson.features.forEach(function(feature) {{
+                if (feature.geometry) {{
+                    convertGeometry(feature.geometry);
+                }}
+            }});
+            return geojson;
+        }}
+
+        function convertGeometry(geom) {{
+            if (geom.type === 'Point') {{
+                var converted = wgs84ToGcj02(geom.coordinates[0], geom.coordinates[1]);
+                geom.coordinates = converted;
+            }} else if (geom.type === 'LineString') {{
+                geom.coordinates = geom.coordinates.map(function(coord) {{
+                    return wgs84ToGcj02(coord[0], coord[1]);
+                }});
+            }} else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {{
+                geom.coordinates = geom.coordinates.map(function(ring) {{
+                    return ring.map(function(coord) {{
+                        return wgs84ToGcj02(coord[0], coord[1]);
+                    }});
+                }});
+            }} else if (geom.type === 'MultiPolygon') {{
+                geom.coordinates = geom.coordinates.map(function(polygon) {{
+                    return polygon.map(function(ring) {{
+                        return ring.map(function(coord) {{
+                            return wgs84ToGcj02(coord[0], coord[1]);
+                        }});
+                    }});
+                }});
+            }}
+        }}
+
+        // 初始化地图
+        var centerConverted = wgs84ToGcj02({center_lon}, {center_lat});
+        var map = L.map('map').setView([centerConverted[1], centerConverted[0]], 14);
+
+        // 底图 - 高德地图（国内稳定可访问）
+        L.tileLayer('https://webrd0{{s}}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={{x}}&y={{y}}&z={{z}}', {{
+            subdomains: ['1', '2', '3', '4'],
+            attribution: '© 高德地图'
         }}).addTo(map);
 
         // 图层数据
@@ -3484,7 +3560,7 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 
         // 道路图层
         if (layersData.roads) {{
-            var roadsData = JSON.parse(layersData.roads);
+            var roadsData = convertGeoJSON(JSON.parse(layersData.roads));
             stats.roads = roadsData.features.length;
             layers.roads = L.geoJSON(roadsData, {{
                 style: {{ color: '#888', weight: 2, opacity: 0.7 }},
@@ -3501,7 +3577,7 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 
         // 管线图层
         if (layersData.pipes) {{
-            var pipesData = JSON.parse(layersData.pipes);
+            var pipesData = convertGeoJSON(JSON.parse(layersData.pipes));
             stats.pipes = pipesData.features.length;
             layers.pipes = L.geoJSON(pipesData, {{
                 style: {{ color: '#3498db', weight: 3, opacity: 0.8 }},
@@ -3511,7 +3587,7 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 
         // 匹配结果图层（按置信度分开）
         if (layersData.matched) {{
-            var matchedData = JSON.parse(layersData.matched);
+            var matchedData = convertGeoJSON(JSON.parse(layersData.matched));
             var highConf = {{ type: 'FeatureCollection', features: [] }};
             var lowConf = {{ type: 'FeatureCollection', features: [] }};
             matchedData.features.forEach(function(f) {{
@@ -3537,7 +3613,7 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 
         // 风险单元图层
         if (layersData.risk_units) {{
-            var riskData = JSON.parse(layersData.risk_units);
+            var riskData = convertGeoJSON(JSON.parse(layersData.risk_units));
             stats.risk_units = riskData.features.length;
             // 统计高低置信度
             stats.risk_high = 0;
@@ -3573,7 +3649,7 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 
         // 节点图层
         if (layersData.nodes) {{
-            var nodesData = JSON.parse(layersData.nodes);
+            var nodesData = convertGeoJSON(JSON.parse(layersData.nodes));
             stats.nodes = nodesData.features.length;
             layers.nodes = L.geoJSON(nodesData, {{
                 pointToLayer: function(f, latlng) {{
