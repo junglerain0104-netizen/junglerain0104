@@ -43,7 +43,7 @@ OUTPUT_DIR = r"C:\Users\28547\Desktop"  # 输出目录
 
 # === 核心连接参数 ===
 SNAP_TOLERANCE = 25.0  # 端点捕捉容差（米）
-GAP_TOLERANCE = 35.0  # T型连接容差（米）
+GAP_TOLERANCE = 60  # T型连接容差（米）
 COLLINEAR_DIST = 120.0  # 共线连接距离（米）
 COLLINEAR_ANGLE = 30.0  # 共线连接角度（度）
 FINAL_SNAP = 30.0  # 最终端点合并距离（米）

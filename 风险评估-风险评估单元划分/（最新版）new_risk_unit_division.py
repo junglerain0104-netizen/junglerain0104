@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-风险评估单元划分工具（含管线预处理+平行优先版）
+风险评估单元划分工具（含管线预处理+道路分割优化版）
 
 核心功能：
 0. 管线数据预处理（新增）：
    - 端点捕捉：差一点没连上的端点，自动连接
    - 间隙填补：一根管线中间断开的小缺口，补上
    - 合并连通段：首尾相连的管线，合并成一条
-1. 提取路网有效节点（基于度数判断：端点+交叉点，过滤弯折点）
-2. 按节点拆分道路，生成带唯一ID的道路段
-2.5. 管道处理：
+1. 管线采样 + 筛选管线附近道路
+2. 在道路交叉点处打断道路
+3. 提取道路节点（端点、交叉点、拐点）
+4. 道路采样
+5. 创建道路段（节点到节点）
+6. 管道处理：
    - 先用linemerge合并所有管线（忽略原始分段）
    - 找真正的节点（端点、交叉点、大角度拐点）
    - 过滤弯折点（度数=2且方向相近的点）
    - 只在真正节点处拆分
-3. 管线段匹配道路段（平行优先：先筛平行的，再选最近的）
-4. 调用高德API为管线相关的无名节点获取POI名称（最大200m）
-5. 按「匹配道路段ID」生成风险单元（同一路段的管线合并）
-6. 导出Excel
+7. 管线段匹配道路段（平行优先：先筛平行的，再选最近的）
+8. 调用高德API为管线相关的无名节点获取POI名称（最大200m）
+9. 按「匹配道路段ID」生成风险单元（同一路段的管线合并）
+10. 导出Excel
 
 管道节点判断：
 - 度数=1 → 端点（保留）
@@ -31,6 +34,7 @@ import pandas as pd
 from shapely.geometry import Point, LineString, MultiLineString, MultiPoint, box, Polygon
 from shapely.ops import unary_union, linemerge, nearest_points, substring
 from shapely.validation import make_valid
+from shapely import STRtree
 import numpy as np
 from pathlib import Path
 import warnings
@@ -47,6 +51,7 @@ class UnionFind:
 
     def __init__(self, n):
         self.parent = list(range(n))
+        self.rank = [0] * n
 
     def find(self, x):
         if self.parent[x] != x:
@@ -55,8 +60,13 @@ class UnionFind:
 
     def union(self, x, y):
         px, py = self.find(x), self.find(y)
-        if px != py:
-            self.parent[py] = px
+        if px == py:
+            return
+        if self.rank[px] < self.rank[py]:
+            px, py = py, px
+        self.parent[py] = px
+        if self.rank[px] == self.rank[py]:
+            self.rank[px] += 1
 
 
 def angle_between_vectors(v1, v2):
@@ -70,8 +80,12 @@ def angle_between_vectors(v1, v2):
 
 def is_same_direction(v1, v2, threshold=30):
     """判断两个向量是否方向相近"""
-    angle = angle_between_vectors(v1, v2)
-    return angle < threshold or angle > (180 - threshold)
+    if v1 is None or v2 is None:
+        return False
+    dot = v1[0] * v2[0] + v1[1] * v2[1]
+    dot = max(-1, min(1, dot))
+    angle = np.degrees(np.arccos(abs(dot)))
+    return angle < threshold
 
 
 def get_valid_string(row, field):
@@ -82,7 +96,7 @@ def get_valid_string(row, field):
     if pd.isna(val):
         return None
     val = str(val).strip()
-    if val == "" or val.lower() == "nan" or val.lower() == "none":
+    if val == "" or val.lower() == "nan" or val.lower() == "none" or val.lower() == "null":
         return None
     return val
 
@@ -134,6 +148,48 @@ def get_line_direction_at_point(line, point):
     return None
 
 
+def get_direction_vector(line, at_start=True):
+    """获取线段方向向量（改进版，往前看多个点）"""
+    coords = list(line.coords)
+    if len(coords) < 2:
+        return None
+
+    if at_start:
+        p1 = coords[0]
+        for i in range(1, min(len(coords), 5)):
+            p2 = coords[i]
+            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+            dist = np.sqrt(dx * dx + dy * dy)
+            if dist > 0.1:
+                return (dx / dist, dy / dist)
+        return None
+    else:
+        p2 = coords[-1]
+        for i in range(len(coords) - 2, max(-1, len(coords) - 6), -1):
+            p1 = coords[i]
+            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+            dist = np.sqrt(dx * dx + dy * dy)
+            if dist > 0.1:
+                return (dx / dist, dy / dist)
+        return None
+
+
+# 道路名称字段列表
+NAME_FIELDS = ['road_name', 'NAME', 'name', 'Name', '道路名称', '道路名', '路名',
+               'NAME_CHN', 'ROAD_NAME', 'RoadName', 'street', 'STREET', 'Street',
+               '街道名', '街道', 'FNAME', 'fname', 'FName', 'ENTINAME', 'entiname',
+               'display_name', 'DISPLAY_NAME', 'mc', 'MC', 'road']
+
+
+def get_road_name(row, idx):
+    """获取道路名称"""
+    for field in NAME_FIELDS:
+        val = get_valid_string(row, field)
+        if val and not val.startswith("无名道路_"):
+            return val
+    return f"无名道路_{idx:06d}"
+
+
 # ==================== 公共工具类和函数结束 ====================
 
 
@@ -150,6 +206,13 @@ SEARCH_BUFFER = 100.0  # 搜索范围（米）
 
 # 平行匹配参数
 PARALLEL_THRESHOLD = 30  # 夹角小于此值认为"平行"（度）
+
+# ==================== 道路分割参数（新增） ====================
+PIPELINE_SAMPLE_INTERVAL = 50.0  # 管线采样间隔（米）
+PIPELINE_BUFFER_DIST = 200.0  # 管线缓冲区距离（米），只处理此范围内的道路
+ROAD_SAMPLE_INTERVAL = 30.0  # 道路采样间隔（米）
+MIN_ROAD_SAMPLE_INTERVAL = 10.0  # 最小采样间隔（米）
+# ==================== 道路分割参数结束 ====================
 
 # ==================== 管线预处理参数 ====================
 SNAP_TOLERANCE = 25.0  # 端点捕捉容差（米）- 距离小于此值的端点会被连接
@@ -198,8 +261,12 @@ CONFIDENCE_ANGLE_HIGH = 30.0  # 角度小于此值为高置信度（度）
 # ==================== 置信度分级参数结束 ====================
 
 # 输出文件名
-OUTPUT_INTERSECTIONS = "精准版_交叉点_端点.shp"
-OUTPUT_SPLIT_ROADS = "精准版_拆分后道路段.shp"
+OUTPUT_PIPELINE_SAMPLES = "精准版_管线采样点.shp"
+OUTPUT_RELATED_ROADS = "精准版_相关道路.shp"
+OUTPUT_BROKEN_ROADS = "精准版_打断后道路.shp"
+OUTPUT_ROAD_NODES = "精准版_道路节点.shp"
+OUTPUT_ROAD_SAMPLES = "精准版_道路采样点.shp"
+OUTPUT_SPLIT_ROADS = "精准版_分割后道路段.shp"
 OUTPUT_ORIGINAL_PIPES = "精准版_原始管线.shp"
 OUTPUT_PREPROCESSED_PIPES = "精准版_预处理后管线.shp"
 OUTPUT_PIPE_NODES = "精准版_管线节点.shp"
@@ -343,7 +410,7 @@ def enhance_nodes_with_poi(nodes_gdf: gpd.GeoDataFrame, target_node_ids: set = N
 
     # 判断是否需要POI命名的正则
     unnamed_pattern = re.compile(r'无名道路_\d+')
-    numbered_pattern = re.compile(r'^(交叉|端点)\d{4}$')
+    numbered_pattern = re.compile(r'^(交叉口|端点|拐点)\d{4}$')
 
     # 筛选需要处理的节点
     need_poi_indices = []
@@ -430,9 +497,9 @@ def enhance_nodes_with_poi(nodes_gdf: gpd.GeoDataFrame, target_node_ids: set = N
                 else:
                     base_name = f"{poi_name}附近"
             elif has_unnamed:
-                real_roads = nodes_gdf.loc[idx, "real_road_names"]
-                if real_roads:
-                    first_road = real_roads.split(";")[0]
+                road_names = nodes_gdf.loc[idx, "road_names"] if "road_names" in nodes_gdf.columns else ""
+                if road_names:
+                    first_road = road_names.split(";")[0]
                     base_name = f"{first_road}({poi_name}附近)路口"
                 else:
                     if node_type == "交叉点":
@@ -524,9 +591,10 @@ def enhance_nodes_with_poi(nodes_gdf: gpd.GeoDataFrame, target_node_ids: set = N
                                         poi_name_counter[poi_name] += 1
 
                                         # 生成新名称
-                                        real_roads = nodes_gdf.loc[idx, "real_road_names"]
-                                        if real_roads:
-                                            first_road = real_roads.split(";")[0]
+                                        road_names = nodes_gdf.loc[
+                                            idx, "road_names"] if "road_names" in nodes_gdf.columns else ""
+                                        if road_names:
+                                            first_road = road_names.split(";")[0]
                                             base_name = f"{first_road}({poi_name}附近)路口"
                                         else:
                                             node_type = nodes_gdf.loc[idx, "node_type"]
@@ -602,168 +670,274 @@ def load_data(file_path: str) -> gpd.GeoDataFrame:
         raise
 
 
-def extract_valid_intersections(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+# ==================== 道路分割相关函数（来自小工具） ====================
+def sample_pipelines(pipes_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    精确提取节点（基于度数判断）：
-    - 度=1：端点（保留）
-    - 度>=3：交叉点（保留）
-    - 度=2：判断角度，方向差异大才是交叉点，否则是弯折点（过滤）
+    对管线进行采样
     """
     print("\n" + "=" * 80)
-    print("步骤1：提取节点（基于度数判断，精确过滤弯折点）")
+    print("步骤1：管线采样")
     print("=" * 80)
 
-    # ==================== 辅助函数 ====================
-    def simplify_road(geom, tolerance=2.0):
-        """简化道路几何，处理MultiLineString"""
+    sample_points = []
+    point_id = 1
+
+    print(f"  采样间隔：{PIPELINE_SAMPLE_INTERVAL} 米")
+
+    for idx, row in pipes_gdf.iterrows():
+        geom = row.geometry
         if geom is None or geom.is_empty:
-            return None
-        if isinstance(geom, MultiLineString):
+            continue
+
+        lines = []
+        if isinstance(geom, LineString):
+            lines = [geom]
+        elif isinstance(geom, MultiLineString):
             lines = list(geom.geoms)
-            if len(lines) == 1:
-                geom = lines[0]
-            else:
-                try:
-                    merged = linemerge(geom)
-                    if isinstance(merged, LineString):
-                        geom = merged
-                    else:
-                        geom = max(lines, key=lambda x: x.length)
-                except:
-                    geom = max(lines, key=lambda x: x.length)
-        return geom.simplify(tolerance, preserve_topology=True)
 
-    def get_direction_vector(line, at_start=True):
-        """获取线段在起点或终点的方向向量"""
-        coords = list(line.coords)
-        if len(coords) < 2:
-            return None
+        for line in lines:
+            if not isinstance(line, LineString) or line.length < 1:
+                continue
 
-        if at_start:
-            p1 = coords[0]
-            for i in range(1, min(len(coords), 5)):
-                p2 = coords[i]
-                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-                dist = np.sqrt(dx * dx + dy * dy)
-                if dist > 0.1:
-                    return (dx / dist, dy / dist)
-            return None
-        else:
-            p2 = coords[-1]
-            for i in range(len(coords) - 2, max(-1, len(coords) - 6), -1):
-                p1 = coords[i]
-                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-                dist = np.sqrt(dx * dx + dy * dy)
-                if dist > 0.1:
-                    return (dx / dist, dy / dist)
-            return None
+            length = line.length
 
-    # ==================== 1. 预处理道路 ====================
-    print("  正在预处理道路数据...")
-    roads_gdf = roads_gdf.copy()
-    roads_gdf["merged_geom"] = roads_gdf["geometry"].apply(simplify_road)
-    roads_gdf = roads_gdf[roads_gdf["merged_geom"].notna()].reset_index(drop=True)
-    print(f"    有效道路数：{len(roads_gdf):,} 条")
+            # 计算采样点数量
+            n_samples = max(1, int(length / PIPELINE_SAMPLE_INTERVAL))
 
-    # ==================== 2. 获取道路名称 ====================
-    print("  正在获取道路名称...")
-    name_fields = ['NAME', 'name', 'Name', '道路名称', '道路名', '路名',
-                   'NAME_CHN', 'ROAD_NAME', 'RoadName', 'road_name',
-                   'street', 'STREET', 'Street', '街道名', '街道',
-                   'FNAME', 'fname', 'FName', 'ENTINAME', 'entiname',
-                   'display_name', 'DISPLAY_NAME', 'mc', 'MC', 'road']
+            # 均匀采样（包括端点）
+            for i in range(n_samples + 1):
+                dist = (i / max(1, n_samples)) * length
+                pt = line.interpolate(dist)
 
-    road_name_map = {}
-    unnamed_count = 0
+                sample_points.append({
+                    "geometry": pt,
+                    "sample_id": f"PS_{point_id:06d}",
+                    "pipe_idx": idx,
+                    "distance_along": round(dist, 1),
+                    "pipe_length": round(length, 1),
+                    "is_endpoint": (i == 0 or i == n_samples)
+                })
+                point_id += 1
 
-    for road_idx, row in roads_gdf.iterrows():
-        road_name = None
-        for field in name_fields:
-            val = get_valid_string(row, field)
-            if val:
-                road_name = val
-                break
+    sample_gdf = gpd.GeoDataFrame(sample_points, crs=pipes_gdf.crs)
 
-        if road_name:
-            road_name_map[road_idx] = road_name
-        else:
-            road_name_map[road_idx] = None
-            unnamed_count += 1
+    print(f"  ✅ 生成 {len(sample_gdf):,} 个管线采样点")
+    return sample_gdf
 
-    named_count = len(roads_gdf) - unnamed_count
-    print(f"    - 有名道路：{named_count:,} 条 ({named_count / len(roads_gdf) * 100:.1f}%)")
-    print(f"    - 无名道路：{unnamed_count:,} 条 ({unnamed_count / len(roads_gdf) * 100:.1f}%)")
 
-    # ==================== 3. 收集端点并统计度数 ====================
-    print("  正在收集道路端点...")
+def filter_roads_near_pipelines(roads_gdf: gpd.GeoDataFrame, pipe_samples_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    筛选管线采样点附近的道路
+    """
+    print("\n" + "=" * 80)
+    print("步骤2：筛选管线附近的道路")
+    print("=" * 80)
+
+    print(f"  缓冲区距离：{PIPELINE_BUFFER_DIST} 米")
+    print(f"  原始道路数：{len(roads_gdf):,} 条")
+
+    # 创建管线采样点的联合缓冲区
+    print("  正在创建缓冲区...")
+    buffer_union = pipe_samples_gdf.geometry.buffer(PIPELINE_BUFFER_DIST).unary_union
+
+    # 筛选与缓冲区相交的道路
+    print("  正在筛选道路...")
+    related_roads = roads_gdf[roads_gdf.geometry.intersects(buffer_union)].copy()
+
+    print(f"  ✅ 筛选出 {len(related_roads):,} 条相关道路 ({len(related_roads) / len(roads_gdf) * 100:.1f}%)")
+
+    return related_roads
+
+
+def break_roads_at_intersections(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    在道路交叉点处打断道路（优化版）
+    """
+    print("\n" + "=" * 80)
+    print("步骤3：在道路交叉点处打断")
+    print("=" * 80)
+
+    # 1. 提取线段
+    print("  正在提取线段...")
+    all_lines = []
+    line_attrs = []
+
+    for idx, row in roads_gdf.iterrows():
+        geom = row.geometry
+        if geom is None or geom.is_empty:
+            continue
+
+        road_name = get_road_name(row, idx)
+
+        geoms = [geom] if isinstance(geom, LineString) else list(geom.geoms) if isinstance(geom,
+                                                                                           MultiLineString) else []
+
+        for g in geoms:
+            if isinstance(g, LineString) and len(g.coords) >= 2:
+                coords = [(c[0], c[1]) for c in g.coords]
+                line = LineString(coords)
+                if line.length > 0.1:
+                    all_lines.append(line)
+                    line_attrs.append({"road_name": road_name, "original_idx": idx})
+
+    print(f"    提取了 {len(all_lines):,} 条线段")
+
+    # 2. 用STRtree找交叉点并记录打断位置
+    print("  正在查找交叉点...")
+    tree = STRtree(all_lines)
+    split_points_per_line = [[] for _ in range(len(all_lines))]
+    intersection_count = 0
+
+    for i, line_i in enumerate(all_lines):
+        if i % 1000 == 0 and i > 0:
+            print(f"    进度：{i:,}/{len(all_lines):,}...")
+
+        candidates = tree.query(line_i)
+
+        for j in candidates:
+            if j <= i:
+                continue
+
+            line_j = all_lines[j]
+            if not line_i.intersects(line_j):
+                continue
+
+            try:
+                intersection = line_i.intersection(line_j)
+            except:
+                continue
+
+            if intersection.is_empty:
+                continue
+
+            points = []
+            if isinstance(intersection, Point):
+                points = [intersection]
+            elif isinstance(intersection, MultiPoint):
+                points = list(intersection.geoms)
+            elif hasattr(intersection, 'geoms'):
+                points = [g for g in intersection.geoms if isinstance(g, Point)]
+
+            for pt in points:
+                intersection_count += 1
+
+                proj_i = line_i.project(pt)
+                if 0.5 < proj_i < line_i.length - 0.5:
+                    split_points_per_line[i].append(proj_i)
+
+                proj_j = line_j.project(pt)
+                if 0.5 < proj_j < line_j.length - 0.5:
+                    split_points_per_line[j].append(proj_j)
+
+    print(f"    发现 {intersection_count:,} 个交叉点")
+
+    # 3. 打断道路
+    print("  正在打断道路...")
+    split_lines = []
+    split_attrs = []
+
+    for line_idx, line in enumerate(all_lines):
+        attrs = line_attrs[line_idx]
+        proj_points = split_points_per_line[line_idx]
+
+        if len(proj_points) == 0:
+            split_lines.append(line)
+            split_attrs.append(attrs)
+            continue
+
+        proj_points = sorted(set(proj_points))
+
+        current_pos = 0
+        for proj in proj_points:
+            if proj > current_pos + 0.5:
+                seg = substring(line, current_pos, proj)
+                if seg.length > 0.5:
+                    split_lines.append(seg)
+                    split_attrs.append(attrs.copy())
+            current_pos = proj
+
+        if current_pos < line.length - 0.5:
+            seg = substring(line, current_pos, line.length)
+            if seg.length > 0.5:
+                split_lines.append(seg)
+                split_attrs.append(attrs.copy())
+
+    print(f"    打断后：{len(all_lines):,} → {len(split_lines):,} 条")
+
+    result_gdf = gpd.GeoDataFrame(split_attrs, geometry=split_lines, crs=roads_gdf.crs)
+    result_gdf["road_id"] = [f"ROAD_{i + 1:06d}" for i in range(len(result_gdf))]
+    result_gdf["length_m"] = result_gdf.geometry.length
+
+    print(f"  ✅ 步骤3完成")
+    return result_gdf
+
+
+def extract_road_nodes(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    提取道路节点并命名
+    节点命名规则：
+    - 交叉点：XX路与YY路交叉口
+    - 端点：XX路端点
+    - 拐点：XX路拐点
+    """
+    print("\n" + "=" * 80)
+    print("步骤4：提取道路节点")
+    print("=" * 80)
+
+    # 收集端点
+    print("  正在收集端点...")
     point_connections = {}
 
-    for road_idx, row in roads_gdf.iterrows():
-        geom = row["merged_geom"]
+    for idx, row in roads_gdf.iterrows():
+        geom = row.geometry
         if geom is None or geom.is_empty:
+            continue
+
+        if isinstance(geom, MultiLineString):
+            geom = max(geom.geoms, key=lambda x: x.length)
+
+        if not isinstance(geom, LineString) or len(geom.coords) < 2:
             continue
 
         coords = list(geom.coords)
-        if len(coords) < 2:
-            continue
+        road_name = row.get("road_name", "")
 
-        road_name = road_name_map.get(road_idx)
+        for is_start in [True, False]:
+            coord = coords[0] if is_start else coords[-1]
+            coord_key = (round(coord[0], 3), round(coord[1], 3))
+            direction = get_direction_vector(geom, at_start=is_start)
 
-        # 起点
-        start_coord = (round(coords[0][0], 3), round(coords[0][1], 3))
-        start_dir = get_direction_vector(geom, at_start=True)
+            if coord_key not in point_connections:
+                point_connections[coord_key] = []
+            point_connections[coord_key].append({
+                "road_idx": idx,
+                "road_name": road_name,
+                "is_start": is_start,
+                "direction": direction,
+                "point": Point(coord)
+            })
 
-        if start_coord not in point_connections:
-            point_connections[start_coord] = []
-        point_connections[start_coord].append({
-            "road_idx": road_idx,
-            "road_name": road_name,
-            "is_start": True,
-            "direction": start_dir,
-            "point": Point(coords[0])
-        })
+    print(f"    收集到 {len(point_connections):,} 个端点")
 
-        # 终点
-        end_coord = (round(coords[-1][0], 3), round(coords[-1][1], 3))
-        end_dir = get_direction_vector(geom, at_start=False)
-
-        if end_coord not in point_connections:
-            point_connections[end_coord] = []
-        point_connections[end_coord].append({
-            "road_idx": road_idx,
-            "road_name": road_name,
-            "is_start": False,
-            "direction": end_dir,
-            "point": Point(coords[-1])
-        })
-
-    print(f"    收集到的点数：{len(point_connections):,} 个")
-
-    # ==================== 4. Union-Find合并邻近点 ====================
-    print(f"  正在合并邻近点（容差：{NODE_MERGE_TOLERANCE}米）...")
-
+    # 合并邻近端点
+    print(f"  正在合并邻近端点（容差：{NODE_MERGE_TOLERANCE}米）...")
     point_list = list(point_connections.keys())
     n_points = len(point_list)
 
     uf = UnionFind(n_points)
 
-    # 空间索引加速
     points_gdf_temp = gpd.GeoDataFrame(
         {"idx": range(n_points)},
         geometry=[Point(p) for p in point_list],
         crs=roads_gdf.crs
     )
-    point_sindex = points_gdf_temp.sindex
+    sindex = points_gdf_temp.sindex
 
     for i in range(n_points):
         pt = point_list[i]
-        query_box = box(
-            pt[0] - NODE_MERGE_TOLERANCE,
-            pt[1] - NODE_MERGE_TOLERANCE,
-            pt[0] + NODE_MERGE_TOLERANCE,
-            pt[1] + NODE_MERGE_TOLERANCE
-        )
-        candidates = list(point_sindex.query(query_box, predicate='intersects'))
+        query_box = box(pt[0] - NODE_MERGE_TOLERANCE, pt[1] - NODE_MERGE_TOLERANCE,
+                        pt[0] + NODE_MERGE_TOLERANCE, pt[1] + NODE_MERGE_TOLERANCE)
+        candidates = list(sindex.query(query_box, predicate='intersects'))
 
         for j in candidates:
             if j <= i:
@@ -773,7 +947,6 @@ def extract_valid_intersections(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame
             if dist <= NODE_MERGE_TOLERANCE:
                 uf.union(i, j)
 
-    # 合并点的连接信息
     merged_points = {}
     for i in range(n_points):
         root = uf.find(i)
@@ -782,240 +955,331 @@ def extract_valid_intersections(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame
         merged_points[root]["connections"].extend(point_connections[point_list[i]])
         merged_points[root]["coords"].append(point_list[i])
 
-    print(f"    合并后的点数：{len(merged_points):,} 个")
+    print(f"    合并后：{len(merged_points):,} 个节点")
 
-    # ==================== 5. 根据度数判断节点类型 ====================
-    print("  正在根据度数判断节点类型...")
-
+    # 判断节点类型并命名
+    print("  正在判断节点类型并命名...")
     nodes = []
-    stats = {"端点": 0, "交叉点": 0, "弯折点_过滤": 0}
-    intersection_counter = 1
-    endpoint_counter = 1
+    stats = {"端点": 0, "交叉点": 0, "拐点": 0, "弯折点": 0}
+    counters = {"交叉口": 1, "端点": 1, "拐点": 1}
 
     for root_idx, data in merged_points.items():
         connections = data["connections"]
         coords = data["coords"]
         degree = len(connections)
 
-        # 计算中心点
         center_x = np.mean([c[0] for c in coords])
         center_y = np.mean([c[1] for c in coords])
         center_point = Point(center_x, center_y)
 
-        # 收集相关道路名称
-        road_names_set = set()
-        road_idx_set = set()
+        # 收集所有道路名，区分有名道路和无名道路
+        named_roads = []  # 有名道路
+        unnamed_roads = []  # 无名道路（带编号）
         for c in connections:
-            road_idx_set.add(c['road_idx'])
-            if c.get('road_name'):
-                road_names_set.add(c['road_name'])
+            rn = c.get('road_name', '')
+            if not rn:
+                continue
+            if rn.startswith("无名道路_"):
+                if rn not in unnamed_roads:
+                    unnamed_roads.append(rn)
+            else:
+                if rn not in named_roads:
+                    named_roads.append(rn)
 
-        real_road_names = list(road_names_set)
-        related_road_indices = list(road_idx_set)
+        # 合并所有道路名用于保存（有名优先）
+        road_names_list = named_roads + unnamed_roads
 
+        # 判断节点类型
         if degree == 1:
             node_type = "端点"
             stats["端点"] += 1
-
         elif degree >= 3:
             node_type = "交叉点"
             stats["交叉点"] += 1
-
         else:  # degree == 2
             conn1, conn2 = connections[0], connections[1]
             dir1 = conn1["direction"]
             dir2 = conn2["direction"]
 
-            # 调整方向
-            if not conn1["is_start"] and dir1 is not None:
+            if not conn1["is_start"] and dir1:
                 dir1 = (-dir1[0], -dir1[1])
-            if not conn2["is_start"] and dir2 is not None:
+            if not conn2["is_start"] and dir2:
                 dir2 = (-dir2[0], -dir2[1])
 
             if is_same_direction(dir1, dir2, ANGLE_THRESHOLD):
-                stats["弯折点_过滤"] += 1
-                continue
+                node_type = "弯折点"
+                stats["弯折点"] += 1
+                continue  # 跳过弯折点，不保存
             else:
-                node_type = "交叉点"
-                stats["交叉点"] += 1
+                node_type = "拐点"
+                stats["拐点"] += 1
 
-        # 生成节点名称（初始版本，后续会被POI增强）
+        # 生成节点名称
         if node_type == "交叉点":
-            if len(real_road_names) >= 2:
-                node_name = f"{real_road_names[0]}与{real_road_names[1]}交叉口"
-            elif len(real_road_names) == 1:
-                # 有一个有名道路，另一个是无名道路
-                node_name = f"{real_road_names[0]}与无名道路_{related_road_indices[0]:06d}交叉口"
+            if len(named_roads) >= 2:
+                # 至少两条有名道路
+                node_name = f"{named_roads[0]}与{named_roads[1]}交叉口"
+            elif len(named_roads) == 1 and len(unnamed_roads) >= 1:
+                # 一条有名道路 + 无名道路（带编号）
+                node_name = f"{named_roads[0]}与{unnamed_roads[0]}交叉口"
+            elif len(named_roads) == 1:
+                # 只有一条有名道路，没有找到无名道路编号
+                node_name = f"{named_roads[0]}与无名道路交叉口"
+            elif len(unnamed_roads) >= 2:
+                # 没有有名道路，但有两条无名道路
+                node_name = f"{unnamed_roads[0]}与{unnamed_roads[1]}交叉口"
+            elif len(unnamed_roads) == 1:
+                # 只有一条无名道路
+                node_name = f"{unnamed_roads[0]}交叉口"
             else:
-                node_name = f"交叉{intersection_counter:04d}"
-                intersection_counter += 1
-        else:
-            if len(real_road_names) >= 1:
-                node_name = f"{real_road_names[0]}端点"
+                node_name = f"交叉口{counters['交叉口']:04d}"
+                counters['交叉口'] += 1
+        elif node_type == "端点":
+            if named_roads:
+                node_name = f"{named_roads[0]}端点"
+            elif unnamed_roads:
+                node_name = f"{unnamed_roads[0]}端点"
             else:
-                node_name = f"端点{endpoint_counter:04d}"
-                endpoint_counter += 1
+                node_name = f"端点{counters['端点']:04d}"
+                counters['端点'] += 1
+        else:  # 拐点
+            if named_roads:
+                node_name = f"{named_roads[0]}拐点"
+            elif unnamed_roads:
+                node_name = f"{unnamed_roads[0]}拐点"
+            else:
+                node_name = f"拐点{counters['拐点']:04d}"
+                counters['拐点'] += 1
 
         nodes.append({
             "geometry": center_point,
             "node_type": node_type,
             "node_name": node_name,
-            "real_road_names": ";".join(real_road_names) if real_road_names else "",
-            "road_count": len(related_road_indices),
+            "road_names": ";".join(road_names_list) if road_names_list else "",
             "degree": degree
         })
 
-    print(f"    - 端点：{stats['端点']:,} 个")
-    print(f"    - 交叉点：{stats['交叉点']:,} 个")
-    print(f"    - 过滤的弯折点：{stats['弯折点_过滤']:,} 个")
+    print(
+        f"    端点：{stats['端点']:,}，交叉点：{stats['交叉点']:,}，拐点：{stats['拐点']:,}，弯折点(已过滤)：{stats['弯折点']:,}")
 
     if not nodes:
-        print("  ⚠️ 警告：未提取到任何节点！")
         return gpd.GeoDataFrame(columns=["geometry", "node_name", "node_type"], crs=roads_gdf.crs)
 
     nodes_gdf = gpd.GeoDataFrame(nodes, crs=roads_gdf.crs)
-    nodes_gdf["node_id"] = [f"{row['node_type'][:2]}{i + 1:04d}" for i, row in nodes_gdf.iterrows()]
 
-    print(f"  ✅ 步骤1完成：提取到 {len(nodes_gdf):,} 个有效节点")
+    # 生成节点ID
+    type_prefix = {"端点": "DD", "交叉点": "JC", "拐点": "GD"}
+    type_counters = {"端点": 1, "交叉点": 1, "拐点": 1}
+    node_ids = []
+    for _, row in nodes_gdf.iterrows():
+        nt = row["node_type"]
+        prefix = type_prefix.get(nt, "ND")
+        node_ids.append(f"{prefix}{type_counters[nt]:04d}")
+        type_counters[nt] += 1
+    nodes_gdf["node_id"] = node_ids
+
+    print(f"  ✅ 步骤4完成：{len(nodes_gdf):,} 个节点")
     return nodes_gdf
 
 
-def split_roads_by_valid_nodes(roads_gdf: gpd.GeoDataFrame, nodes_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """按有效节点拆分道路"""
+def sample_roads(roads_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    对道路进行采样
+    """
     print("\n" + "=" * 80)
-    print("步骤2：按有效节点拆分道路")
+    print("步骤5：道路采样")
     print("=" * 80)
 
-    # 构建节点坐标映射
-    node_info_map = {}
-    for _, row in nodes_gdf.iterrows():
-        coord_key = (round(row.geometry.x, 3), round(row.geometry.y, 3))
-        node_info_map[coord_key] = {
-            "node_id": row["node_id"],
-            "node_name": row["node_name"]
+    sample_points = []
+    point_id = 1
+
+    print(f"  基础采样间隔：{ROAD_SAMPLE_INTERVAL} 米")
+
+    for idx, row in roads_gdf.iterrows():
+        geom = row.geometry
+        if geom is None or geom.is_empty:
+            continue
+
+        lines = []
+        if isinstance(geom, LineString):
+            lines = [geom]
+        elif isinstance(geom, MultiLineString):
+            lines = list(geom.geoms)
+
+        road_name = get_road_name(row, idx)
+
+        for line in lines:
+            if not isinstance(line, LineString) or line.length < 1:
+                continue
+
+            length = line.length
+
+            # 根据长度调整采样间隔
+            if length < 30:
+                interval = max(MIN_ROAD_SAMPLE_INTERVAL, length / 3)
+            elif length < 100:
+                interval = 20
+            elif length < 300:
+                interval = 30
+            else:
+                interval = ROAD_SAMPLE_INTERVAL
+
+            # 计算采样数（至少1个）
+            n_samples = max(1, int(length / interval))
+
+            # 均匀分布（不含端点）
+            for i in range(1, n_samples + 1):
+                dist = (i / (n_samples + 1)) * length
+                pt = line.interpolate(dist)
+
+                sample_points.append({
+                    "geometry": pt,
+                    "sample_id": f"RS_{point_id:06d}",
+                    "road_idx": idx,
+                    "road_name": road_name,
+                    "distance_along": round(dist, 1),
+                    "road_length": round(length, 1)
+                })
+                point_id += 1
+
+    if not sample_points:
+        return gpd.GeoDataFrame(columns=["geometry", "sample_id"], crs=roads_gdf.crs)
+
+    sample_gdf = gpd.GeoDataFrame(sample_points, crs=roads_gdf.crs)
+
+    print(f"  ✅ 步骤5完成：{len(sample_gdf):,} 个道路采样点")
+    return sample_gdf
+
+
+def create_road_segments(broken_roads_gdf: gpd.GeoDataFrame, nodes_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    创建道路段，连接节点，并命名为"XX节点到YY节点"
+    """
+    print("\n" + "=" * 80)
+    print("步骤6：创建道路段并命名")
+    print("=" * 80)
+
+    nodes_sindex = nodes_gdf.sindex
+
+    # 坐标到节点映射
+    coord_to_node = {}
+    for _, node in nodes_gdf.iterrows():
+        coord_key = (round(node.geometry.x, 3), round(node.geometry.y, 3))
+        coord_to_node[coord_key] = {
+            "node_id": node["node_id"],
+            "node_name": node["node_name"],
+            "node_type": node["node_type"]
         }
 
-    name_fields = ['NAME', 'name', 'Name', '道路名称', '道路名', '路名',
-                   'NAME_CHN', 'ROAD_NAME', 'RoadName', 'road_name',
-                   'street', 'STREET', 'Street', '街道名', '街道',
-                   'FNAME', 'fname', 'FName', 'ENTINAME', 'entiname',
-                   'display_name', 'DISPLAY_NAME', 'mc', 'MC', 'road']
+    segments = []
+    segment_id = 1
+    matched = partial = unmatched = 0
+    search_tol = NODE_MERGE_TOLERANCE * 3
 
-    split_road_segments = []
-    segment_id_counter = 1
-    unnamed_road_count = 0
+    print(f"  正在处理 {len(broken_roads_gdf):,} 条道路...")
 
-    print(f"  正在拆分道路（共 {len(roads_gdf):,} 条）...")
-    for idx, row in roads_gdf.iterrows():
-        if idx % 1000 == 0 and idx > 0:
-            print(f"    进度：{idx:,}/{len(roads_gdf):,}")
-
-        # 获取道路名称
-        road_name = None
-        for field in name_fields:
-            val = get_valid_string(row, field)
-            if val:
-                road_name = val
-                break
-
-        if not road_name:
-            road_name = f"无名道路_{idx:06d}"
-            unnamed_road_count += 1
-
-        # 处理几何
+    for idx, row in broken_roads_gdf.iterrows():
         geom = row.geometry
+        if geom is None or geom.is_empty:
+            continue
+
         if isinstance(geom, MultiLineString):
-            lines = list(geom.geoms)
-            if len(lines) == 1:
-                geom = lines[0]
-            else:
-                try:
-                    merged = linemerge(geom)
-                    if isinstance(merged, LineString):
-                        geom = merged
-                    else:
-                        geom = max(lines, key=lambda x: x.length)
-                except:
-                    geom = max(lines, key=lambda x: x.length)
+            geom = max(geom.geoms, key=lambda x: x.length)
 
-        if not isinstance(geom, LineString) or geom.length < 1e-3:
+        if not isinstance(geom, LineString) or geom.length < 0.1:
             continue
 
-        line = geom
-        line_bbox = line.bounds
+        coords = list(geom.coords)
+        start_pt = Point(coords[0])
+        end_pt = Point(coords[-1])
 
-        # 找这条道路上的节点
-        candidate_nodes = nodes_gdf.cx[
-            line_bbox[0] - NODE_MERGE_TOLERANCE:line_bbox[2] + NODE_MERGE_TOLERANCE,
-            line_bbox[1] - NODE_MERGE_TOLERANCE:line_bbox[3] + NODE_MERGE_TOLERANCE
-        ].copy()
+        road_name = row.get("road_name", f"道路_{idx}")
+        road_id = row.get("road_id", f"ROAD_{idx:06d}")
 
-        if candidate_nodes.empty:
+        # 查找起点节点（先精确匹配，再空间搜索）
+        start_key = (round(coords[0][0], 3), round(coords[0][1], 3))
+        start_node = coord_to_node.get(start_key)
+
+        if not start_node:
+            start_box = box(start_pt.x - search_tol, start_pt.y - search_tol,
+                            start_pt.x + search_tol, start_pt.y + search_tol)
+            candidates = list(nodes_sindex.query(start_box, predicate='intersects'))
+            min_dist = float('inf')
+            for ni in candidates:
+                node = nodes_gdf.iloc[ni]
+                dist = start_pt.distance(node.geometry)
+                if dist < min_dist and dist < search_tol:
+                    min_dist = dist
+                    start_node = {"node_id": node["node_id"], "node_name": node["node_name"],
+                                  "node_type": node["node_type"]}
+
+        # 查找终点节点
+        end_key = (round(coords[-1][0], 3), round(coords[-1][1], 3))
+        end_node = coord_to_node.get(end_key)
+
+        if not end_node:
+            end_box = box(end_pt.x - search_tol, end_pt.y - search_tol,
+                          end_pt.x + search_tol, end_pt.y + search_tol)
+            candidates = list(nodes_sindex.query(end_box, predicate='intersects'))
+            min_dist = float('inf')
+            for ni in candidates:
+                node = nodes_gdf.iloc[ni]
+                dist = end_pt.distance(node.geometry)
+                if dist < min_dist and dist < search_tol:
+                    min_dist = dist
+                    end_node = {"node_id": node["node_id"], "node_name": node["node_name"],
+                                "node_type": node["node_type"]}
+
+        # 统计匹配情况
+        if start_node and end_node:
+            matched += 1
+            match_status = "完全匹配"
+        elif start_node or end_node:
+            partial += 1
+            match_status = "部分匹配"
+        else:
+            unmatched += 1
+            match_status = "未匹配"
+
+        # 跳过起终点相同的极短路段
+        if start_node and end_node and start_node["node_id"] == end_node["node_id"]:
             continue
 
-        candidate_nodes["distance_to_road"] = candidate_nodes.geometry.distance(line)
-        road_nodes = candidate_nodes[candidate_nodes["distance_to_road"] < NODE_MERGE_TOLERANCE].copy()
+        # 生成段名称
+        start_name = start_node["node_name"] if start_node else "未知起点"
+        end_name = end_node["node_name"] if end_node else "未知终点"
+        segment_name = f"{start_name}到{end_name}"
 
-        if len(road_nodes) < 2:
-            continue
+        segments.append({
+            "geometry": geom,
+            "road_segment_id": f"ROAD_SEG_{segment_id:06d}",
+            "segment_name": segment_name,  # 关键：段命名
+            "road_id": road_id,
+            "original_road_name": road_name,
+            "start_node_id": start_node["node_id"] if start_node else "",
+            "end_node_id": end_node["node_id"] if end_node else "",
+            "start_node_name": start_name,
+            "end_node_name": end_name,
+            "segment_length_m": round(geom.length, 1),
+            "match_status": match_status
+        })
+        segment_id += 1
 
-        road_nodes["project_distance"] = road_nodes.geometry.apply(lambda p: line.project(p))
-        road_nodes = road_nodes.sort_values("project_distance").reset_index(drop=True)
+    if not segments:
+        return gpd.GeoDataFrame(columns=["geometry", "road_segment_id", "segment_name"], crs=broken_roads_gdf.crs)
 
-        for i in range(len(road_nodes) - 1):
-            start_node = road_nodes.iloc[i]
-            end_node = road_nodes.iloc[i + 1]
+    segments_gdf = gpd.GeoDataFrame(segments, crs=broken_roads_gdf.crs)
 
-            start_dist = start_node["project_distance"]
-            end_dist = end_node["project_distance"]
+    print(f"\n  📊 匹配统计：")
+    print(f"    完全匹配：{matched:,} 条 ({matched / len(segments) * 100:.1f}%)")
+    print(f"    部分匹配：{partial:,} 条")
+    print(f"    未匹配：{unmatched:,} 条")
+    print(f"    总长度：{segments_gdf['segment_length_m'].sum():,.0f} 米")
+    print(f"  ✅ 步骤6完成：{len(segments_gdf):,} 条道路段")
+    return segments_gdf
 
-            if end_dist - start_dist < 1e-3:
-                continue
 
-            start_point = line.interpolate(start_dist)
-            end_point = line.interpolate(end_dist)
-            segment_geom = LineString([start_point, end_point])
-
-            segment_length = segment_geom.length
-            if segment_length < 1e-3:
-                continue
-
-            segment_name = f"{start_node['node_name']}到{end_node['node_name']}"
-
-            # 获取POI信息（如果有）
-            start_poi = start_node.get("poi_name", "") if "poi_name" in start_node.index else ""
-            end_poi = end_node.get("poi_name", "") if "poi_name" in end_node.index else ""
-            start_poi_called = start_node.get("poi_called", "否") if "poi_called" in start_node.index else "否"
-            end_poi_called = end_node.get("poi_called", "否") if "poi_called" in end_node.index else "否"
-
-            segment_data = {
-                "geometry": segment_geom,
-                "road_segment_id": f"ROAD_SEG_{segment_id_counter:06d}",
-                "original_road_name": road_name,
-                "segment_name": segment_name,
-                "start_node_id": start_node["node_id"],
-                "end_node_id": end_node["node_id"],
-                "start_node_name": start_node["node_name"],
-                "end_node_name": end_node["node_name"],
-                "start_poi": start_poi,
-                "end_poi": end_poi,
-                "start_poi_called": start_poi_called,
-                "end_poi_called": end_poi_called,
-                "segment_length_m": segment_length
-            }
-
-            split_road_segments.append(segment_data)
-            segment_id_counter += 1
-
-    split_roads_gdf = gpd.GeoDataFrame(split_road_segments, crs=roads_gdf.crs)
-
-    print(f"\n  📊 道路拆分统计：")
-    print(f"    - 原始道路数：{len(roads_gdf):,} 条")
-    print(f"    - 拆分后道路段数：{len(split_roads_gdf):,} 条")
-    print(f"    - 无名称道路：{unnamed_road_count:,} 条")
-    print(f"  ✅ 步骤2完成")
-
-    return split_roads_gdf
+# ==================== 道路分割相关函数结束 ====================
 
 
 def get_line_direction_vector(geom):
@@ -2399,7 +2663,7 @@ def split_pipelines(pipes_gdf: gpd.GeoDataFrame):
     返回：(split_pipes_gdf, pipe_nodes_gdf)
     """
     print("\n" + "=" * 80)
-    print("步骤2.5：拆分管道（按真正交点和端点）")
+    print("步骤7：拆分管道（按真正交点和端点）")
     print("=" * 80)
 
     PIPE_MERGE_TOLERANCE = 2.0
@@ -2706,7 +2970,7 @@ def split_pipelines(pipes_gdf: gpd.GeoDataFrame):
     print(f"    - 原始总长度：{original_total_length:,.1f} 米")
     print(f"    - 拆分后总长度：{split_total_length:,.1f} 米")
     print(f"    - 长度保留率：{length_ratio:.2f}%")
-    print(f"  ✅ 步骤2.5完成")
+    print(f"  ✅ 步骤7完成")
 
     return split_pipes_gdf, pipe_nodes_gdf
 
@@ -2723,7 +2987,7 @@ def match_pipelines_to_road_segments(pipes_gdf: gpd.GeoDataFrame,
     4. 没有平行的才退回选最近的
     """
     print("\n" + "=" * 80)
-    print("步骤3：管线段匹配道路段（平行优先）")
+    print("步骤8：管线段匹配道路段（平行优先）")
     print("=" * 80)
     print(f"  📋 平行阈值：夹角<{PARALLEL_THRESHOLD}度")
     print(f"  📋 逻辑：先筛平行 → 再选最近")
@@ -2924,7 +3188,7 @@ def match_pipelines_to_road_segments(pipes_gdf: gpd.GeoDataFrame,
     low_conf = len(matched_pipelines) - high_conf
     print(f"    - 置信度统计：高={high_conf:,} 条，低={low_conf:,} 条")
 
-    print(f"  ✅ 步骤3完成")
+    print(f"  ✅ 步骤8完成")
 
     return matched_pipes_gdf
 
@@ -2935,7 +3199,7 @@ def generate_risk_units_by_pipe_road(matched_pipes_gdf: gpd.GeoDataFrame) -> gpd
     逻辑：匹配到同一路段的所有管线 → 合并为一个风险单元
     """
     print("\n" + "=" * 80)
-    print("步骤4：生成风险评估单元")
+    print("步骤9：生成风险评估单元")
     print("=" * 80)
 
     # 定义几何验证函数
@@ -3033,8 +3297,7 @@ def generate_risk_units_by_pipe_road(matched_pipes_gdf: gpd.GeoDataFrame) -> gpd
                 end_name = group["matched_end_node_name"].iloc[0] if "matched_end_node_name" in group.columns else ""
 
                 # 如果两端都包含"无名道路"或都是数字编号格式
-                import re
-                unnamed_pattern = re.compile(r'无名道路|^(交叉|端点)\d{4}$')
+                unnamed_pattern = re.compile(r'无名道路|^(交叉口|端点|拐点)\d{4}$')
                 start_unnamed = bool(unnamed_pattern.search(str(start_name))) if start_name else True
                 end_unnamed = bool(unnamed_pattern.search(str(end_name))) if end_name else True
 
@@ -3109,7 +3372,7 @@ def generate_risk_units_by_pipe_road(matched_pipes_gdf: gpd.GeoDataFrame) -> gpd
         for i, row in risk_units_gdf.head(3).iterrows():
             print(f"    {i + 1}. {row['risk_unit_name'][:80]}")
 
-    print(f"  ✅ 步骤4完成")
+    print(f"  ✅ 步骤9完成")
 
     return risk_units_gdf
 
@@ -3266,8 +3529,6 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
         .legend-circle {{ width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }}
         .filter-section {{ margin-top: 15px; padding-top: 15px; border-top: 1px solid #eee; }}
         .filter-section label {{ display: block; margin: 5px 0; font-size: 13px; cursor: pointer; }}
-
-        /* 详情面板 */
         .detail-panel {{
             position: absolute; top: 10px; left: 10px; z-index: 1000;
             background: white; padding: 15px; border-radius: 8px;
@@ -3286,8 +3547,6 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
         .poi-info {{ color: #3498db; }}
         .section-title {{ background: #f5f5f5; font-weight: bold; color: #333; }}
         .hint {{ font-size: 11px; color: #999; margin-top: 10px; padding-top: 10px; border-top: 1px solid #eee; }}
-
-        /* 弹窗样式 */
         .popup-content {{ font-size: 12px; max-width: 280px; }}
         .popup-content table {{ width: 100%; border-collapse: collapse; }}
         .popup-content td {{ padding: 3px 5px; border-bottom: 1px solid #eee; }}
@@ -3296,12 +3555,9 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 </head>
 <body>
     <div id="map"></div>
-
-    <!-- 右侧控制面板 -->
     <div class="info-panel">
         <h3>🗺️ 管线风险单元可视化</h3>
         <div class="stats" id="stats"></div>
-
         <div class="filter-section">
             <strong>图层控制</strong>
             <label><input type="checkbox" id="layer-roads" checked> 🛣️ 道路</label>
@@ -3311,7 +3567,6 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
             <label><input type="checkbox" id="layer-risk" checked> 🟣 风险单元</label>
             <label><input type="checkbox" id="layer-nodes"> 📍 节点</label>
         </div>
-
         <div class="legend">
             <strong>图例</strong>
             <div class="legend-item"><div class="legend-color" style="background:#888"></div>道路</div>
@@ -3322,404 +3577,53 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
             <div class="legend-item"><div class="legend-color" style="background:#c0392b; height:8px"></div>风险单元（低置信）</div>
             <div class="legend-item"><div class="legend-color" style="background:#00ff00; height:10px"></div>🔆 选中高亮</div>
         </div>
-
-        <div class="hint">
-            💡 点击风险单元查看详情，同时高亮显示对应道路
-        </div>
+        <div class="hint">💡 点击风险单元查看详情，同时高亮显示对应道路</div>
     </div>
-
-    <!-- 左侧详情面板 -->
     <div class="detail-panel" id="detailPanel">
-        <h4>
-            <span>📋 风险单元详情</span>
-            <span class="close-btn" onclick="closeDetailPanel()">✕</span>
-        </h4>
+        <h4><span>📋 风险单元详情</span><span class="close-btn" onclick="closeDetailPanel()">✕</span></h4>
         <div id="detailContent"></div>
     </div>
-
     <script>
-        // WGS84转GCJ-02坐标转换（解决高德地图偏移问题）
         var PI = 3.1415926535897932384626;
-        var a = 6378245.0;  // 长半轴
-        var ee = 0.00669342162296594323;  // 扁率
-
-        function outOfChina(lng, lat) {{
-            return (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271);
-        }}
-
-        function transformLat(x, y) {{
-            var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
-            ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
-            ret += (20.0 * Math.sin(y * PI) + 40.0 * Math.sin(y / 3.0 * PI)) * 2.0 / 3.0;
-            ret += (160.0 * Math.sin(y / 12.0 * PI) + 320 * Math.sin(y * PI / 30.0)) * 2.0 / 3.0;
-            return ret;
-        }}
-
-        function transformLng(x, y) {{
-            var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
-            ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
-            ret += (20.0 * Math.sin(x * PI) + 40.0 * Math.sin(x / 3.0 * PI)) * 2.0 / 3.0;
-            ret += (150.0 * Math.sin(x / 12.0 * PI) + 300.0 * Math.sin(x / 30.0 * PI)) * 2.0 / 3.0;
-            return ret;
-        }}
-
-        function wgs84ToGcj02(lng, lat) {{
-            if (outOfChina(lng, lat)) return [lng, lat];
-            var dLat = transformLat(lng - 105.0, lat - 35.0);
-            var dLng = transformLng(lng - 105.0, lat - 35.0);
-            var radLat = lat / 180.0 * PI;
-            var magic = Math.sin(radLat);
-            magic = 1 - ee * magic * magic;
-            var sqrtMagic = Math.sqrt(magic);
-            dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * PI);
-            dLng = (dLng * 180.0) / (a / sqrtMagic * Math.cos(radLat) * PI);
-            return [lng + dLng, lat + dLat];
-        }}
-
-        // 转换GeoJSON坐标
-        function convertGeoJSON(geojson) {{
-            if (!geojson || !geojson.features) return geojson;
-            geojson.features.forEach(function(feature) {{
-                if (feature.geometry) {{
-                    convertGeometry(feature.geometry);
-                }}
-            }});
-            return geojson;
-        }}
-
-        function convertGeometry(geom) {{
-            if (geom.type === 'Point') {{
-                var converted = wgs84ToGcj02(geom.coordinates[0], geom.coordinates[1]);
-                geom.coordinates = converted;
-            }} else if (geom.type === 'LineString') {{
-                geom.coordinates = geom.coordinates.map(function(coord) {{
-                    return wgs84ToGcj02(coord[0], coord[1]);
-                }});
-            }} else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {{
-                geom.coordinates = geom.coordinates.map(function(ring) {{
-                    return ring.map(function(coord) {{
-                        return wgs84ToGcj02(coord[0], coord[1]);
-                    }});
-                }});
-            }} else if (geom.type === 'MultiPolygon') {{
-                geom.coordinates = geom.coordinates.map(function(polygon) {{
-                    return polygon.map(function(ring) {{
-                        return ring.map(function(coord) {{
-                            return wgs84ToGcj02(coord[0], coord[1]);
-                        }});
-                    }});
-                }});
-            }}
-        }}
-
-        // 初始化地图
+        var a = 6378245.0;
+        var ee = 0.00669342162296594323;
+        function outOfChina(lng, lat) {{ return (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271); }}
+        function transformLat(x, y) {{ var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x)); ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0; ret += (20.0 * Math.sin(y * PI) + 40.0 * Math.sin(y / 3.0 * PI)) * 2.0 / 3.0; ret += (160.0 * Math.sin(y / 12.0 * PI) + 320 * Math.sin(y * PI / 30.0)) * 2.0 / 3.0; return ret; }}
+        function transformLng(x, y) {{ var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x)); ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0; ret += (20.0 * Math.sin(x * PI) + 40.0 * Math.sin(x / 3.0 * PI)) * 2.0 / 3.0; ret += (150.0 * Math.sin(x / 12.0 * PI) + 300.0 * Math.sin(x / 30.0 * PI)) * 2.0 / 3.0; return ret; }}
+        function wgs84ToGcj02(lng, lat) {{ if (outOfChina(lng, lat)) return [lng, lat]; var dLat = transformLat(lng - 105.0, lat - 35.0); var dLng = transformLng(lng - 105.0, lat - 35.0); var radLat = lat / 180.0 * PI; var magic = Math.sin(radLat); magic = 1 - ee * magic * magic; var sqrtMagic = Math.sqrt(magic); dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * PI); dLng = (dLng * 180.0) / (a / sqrtMagic * Math.cos(radLat) * PI); return [lng + dLng, lat + dLat]; }}
+        function convertGeoJSON(geojson) {{ if (!geojson || !geojson.features) return geojson; geojson.features.forEach(function(feature) {{ if (feature.geometry) {{ convertGeometry(feature.geometry); }} }}); return geojson; }}
+        function convertGeometry(geom) {{ if (geom.type === 'Point') {{ var converted = wgs84ToGcj02(geom.coordinates[0], geom.coordinates[1]); geom.coordinates = converted; }} else if (geom.type === 'LineString') {{ geom.coordinates = geom.coordinates.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }} else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {{ geom.coordinates = geom.coordinates.map(function(ring) {{ return ring.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }}); }} else if (geom.type === 'MultiPolygon') {{ geom.coordinates = geom.coordinates.map(function(polygon) {{ return polygon.map(function(ring) {{ return ring.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }}); }}); }} }}
         var centerConverted = wgs84ToGcj02({center_lon}, {center_lat});
         var map = L.map('map').setView([centerConverted[1], centerConverted[0]], 14);
-
-        // 底图 - 高德地图（国内稳定可访问）
-        L.tileLayer('https://webrd0{{s}}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={{x}}&y={{y}}&z={{z}}', {{
-            subdomains: ['1', '2', '3', '4'],
-            attribution: '© 高德地图'
-        }}).addTo(map);
-
-        // 图层数据
+        L.tileLayer('https://webrd0{{s}}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={{x}}&y={{y}}&z={{z}}', {{ subdomains: ['1', '2', '3', '4'], attribution: '© 高德地图' }}).addTo(map);
         var layersData = {json.dumps(layers_data)};
-
-        // 创建图层
         var layers = {{}};
         var stats = {{}};
-        var selectedLayer = null;  // 当前选中的图层
-        var highlightedRoad = null;  // 当前高亮的道路
-        var roadsById = {{}};  // 道路ID索引
-
-        // 关闭详情面板
-        function closeDetailPanel() {{
-            document.getElementById('detailPanel').style.display = 'none';
-            clearSelection();
-        }}
-
-        // 清除选中状态
-        function clearSelection() {{
-            if (selectedLayer) {{
-                // 恢复原样式
-                if (selectedLayer._originalStyle) {{
-                    selectedLayer.setStyle(selectedLayer._originalStyle);
-                }}
-                selectedLayer = null;
-            }}
-            if (highlightedRoad) {{
-                highlightedRoad.setStyle({{ color: '#888', weight: 2, opacity: 0.7 }});
-                highlightedRoad = null;
-            }}
-        }}
-
-        // 生成风险单元详情HTML
-        function createRiskUnitDetail(props) {{
-            var html = '<table class="detail-table">';
-
-            // 基本信息
-            html += '<tr class="section-title"><td colspan="2">📍 基本信息</td></tr>';
-            html += '<tr><td>单元ID</td><td>' + (props.risk_unit_id || '-') + '</td></tr>';
-            html += '<tr><td>单元名称</td><td>' + (props.risk_unit_name || '-') + '</td></tr>';
-
-            // 匹配道路信息
-            html += '<tr class="section-title"><td colspan="2">🛣️ 匹配道路</td></tr>';
-            html += '<tr><td>道路名称</td><td><strong>' + (props.matched_road_name || '-') + '</strong></td></tr>';
-            html += '<tr><td>路段ID</td><td>' + (props.matched_road_segment_id || '-') + '</td></tr>';
-            html += '<tr><td>路段描述</td><td>' + (props.matched_road_segment_name || '-') + '</td></tr>';
-
-            // POI信息
-            html += '<tr class="section-title"><td colspan="2">📌 位置信息（POI）</td></tr>';
-            var hasPoi = props.has_poi === '是';
-            html += '<tr><td>起点POI</td><td class="poi-info">' + (props.start_poi || '无') + '</td></tr>';
-            html += '<tr><td>终点POI</td><td class="poi-info">' + (props.end_poi || '无') + '</td></tr>';
-            html += '<tr><td>POI状态</td><td>' + (hasPoi ? '<span class="confidence-high">✓ 已获取</span>' : '<span class="confidence-low">✗ 未获取</span>') + '</td></tr>';
-
-            // 管线统计
-            html += '<tr class="section-title"><td colspan="2">📊 管线统计</td></tr>';
-            html += '<tr><td>管线数量</td><td>' + (props.total_pipe_count || 0) + ' 条</td></tr>';
-            html += '<tr><td>管线总长</td><td>' + (props.total_pipe_length_m ? props.total_pipe_length_m.toFixed(1) : 0) + ' 米</td></tr>';
-
-            // 匹配质量
-            html += '<tr class="section-title"><td colspan="2">📈 匹配质量</td></tr>';
-            var confLevel = props.confidence_level;
-            html += '<tr><td>置信度</td><td>' + (confLevel === '高' ? '<span class="confidence-high">高</span>' : '<span class="confidence-low">低</span>') + '</td></tr>';
-            html += '<tr><td>平均距离</td><td>' + (props.avg_distance_to_road_m ? props.avg_distance_to_road_m.toFixed(1) : '-') + ' 米</td></tr>';
-            html += '<tr><td>最大距离</td><td>' + (props.max_distance_to_road_m ? props.max_distance_to_road_m.toFixed(1) : '-') + ' 米</td></tr>';
-            html += '<tr><td>平均夹角</td><td>' + (props.avg_angle_to_road_deg ? props.avg_angle_to_road_deg.toFixed(1) : '-') + '°</td></tr>';
-
-            html += '</table>';
-            return html;
-        }}
-
-        // 点击风险单元
-        function onRiskUnitClick(e) {{
-            var layer = e.target;
-            var props = layer.feature.properties;
-
-            // 清除之前的选中
-            clearSelection();
-
-            // 保存原样式并高亮选中
-            layer._originalStyle = {{
-                color: props.confidence_level === '高' ? '#9b59b6' : '#c0392b',
-                weight: 5,
-                opacity: 0.8
-            }};
-            layer.setStyle({{
-                color: '#00ff00',
-                weight: 8,
-                opacity: 1
-            }});
-            selectedLayer = layer;
-
-            // 高亮对应的道路
-            var roadSegmentId = props.matched_road_segment_id;
-            if (roadSegmentId && roadsById[roadSegmentId]) {{
-                highlightedRoad = roadsById[roadSegmentId];
-                highlightedRoad.setStyle({{
-                    color: '#00ff00',
-                    weight: 6,
-                    opacity: 1
-                }});
-                highlightedRoad.bringToFront();
-            }}
-
-            // 显示详情面板
-            document.getElementById('detailContent').innerHTML = createRiskUnitDetail(props);
-            document.getElementById('detailPanel').style.display = 'block';
-
-            // 把选中的图层放到最上面
-            layer.bringToFront();
-        }}
-
-        // 简单弹窗（用于其他图层）
-        function createSimplePopup(props, type) {{
-            var html = '<div class="popup-content"><table>';
-            var fieldMap = {{
-                'roads': {{'road_segment_id': '路段ID', 'segment_name': '路段名称', 'original_road_name': '道路名称'}},
-                'pipes': {{'pipe_id': '管线ID', 'length_m': '长度(米)'}},
-                'matched': {{'pipe_id': '管线ID', 'matched_road_segment_name': '匹配路段', 'distance_to_road_m': '距离(米)', 'angle_to_road_deg': '夹角(度)', 'confidence_level': '置信度'}},
-                'nodes': {{'node_id': '节点ID', 'node_name': '节点名称', 'node_type': '类型', 'poi_name': 'POI名称'}}
-            }};
-            var fields = fieldMap[type] || {{}};
-            for (var key in fields) {{
-                if (props[key] !== undefined && props[key] !== '' && props[key] !== null) {{
-                    var val = props[key];
-                    if (key === 'confidence_level') {{
-                        val = val === '高' ? '<span class="confidence-high">高</span>' : '<span class="confidence-low">低</span>';
-                    }} else if (typeof val === 'number') {{
-                        val = val.toFixed(1);
-                    }}
-                    html += '<tr><td>' + fields[key] + '</td><td>' + val + '</td></tr>';
-                }}
-            }}
-            html += '</table></div>';
-            return html;
-        }}
-
-        // 道路图层
-        if (layersData.roads) {{
-            var roadsData = convertGeoJSON(JSON.parse(layersData.roads));
-            stats.roads = roadsData.features.length;
-            layers.roads = L.geoJSON(roadsData, {{
-                style: {{ color: '#888', weight: 2, opacity: 0.7 }},
-                onEachFeature: function(f, l) {{
-                    // 建立ID索引
-                    if (f.properties.road_segment_id) {{
-                        roadsById[f.properties.road_segment_id] = l;
-                    }}
-                    l.bindPopup(createSimplePopup(f.properties, 'roads'));
-                }}
-            }});
-            layers.roads.addTo(map);
-        }}
-
-        // 管线图层
-        if (layersData.pipes) {{
-            var pipesData = convertGeoJSON(JSON.parse(layersData.pipes));
-            stats.pipes = pipesData.features.length;
-            layers.pipes = L.geoJSON(pipesData, {{
-                style: {{ color: '#3498db', weight: 3, opacity: 0.8 }},
-                onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'pipes')); }}
-            }});
-        }}
-
-        // 匹配结果图层（按置信度分开）
-        if (layersData.matched) {{
-            var matchedData = convertGeoJSON(JSON.parse(layersData.matched));
-            var highConf = {{ type: 'FeatureCollection', features: [] }};
-            var lowConf = {{ type: 'FeatureCollection', features: [] }};
-            matchedData.features.forEach(function(f) {{
-                if (f.properties.confidence_level === '高') {{
-                    highConf.features.push(f);
-                }} else {{
-                    lowConf.features.push(f);
-                }}
-            }});
-            stats.matched_high = highConf.features.length;
-            stats.matched_low = lowConf.features.length;
-
-            layers.matched = L.geoJSON(highConf, {{
-                style: {{ color: '#27ae60', weight: 3, opacity: 0.9 }},
-                onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'matched')); }}
-            }});
-
-            layers.matched_low = L.geoJSON(lowConf, {{
-                style: {{ color: '#f39c12', weight: 3, opacity: 0.9 }},
-                onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'matched')); }}
-            }});
-        }}
-
-        // 风险单元图层
-        if (layersData.risk_units) {{
-            var riskData = convertGeoJSON(JSON.parse(layersData.risk_units));
-            stats.risk_units = riskData.features.length;
-            // 统计高低置信度
-            stats.risk_high = 0;
-            stats.risk_low = 0;
-            riskData.features.forEach(function(f) {{
-                if (f.properties.confidence_level === '高') stats.risk_high++;
-                else stats.risk_low++;
-            }});
-
-            layers.risk = L.geoJSON(riskData, {{
-                style: function(f) {{
-                    var color = f.properties.confidence_level === '高' ? '#9b59b6' : '#c0392b';
-                    return {{ color: color, weight: 5, opacity: 0.8 }};
-                }},
-                onEachFeature: function(f, l) {{
-                    l.on('click', onRiskUnitClick);
-                    // 悬停效果
-                    l.on('mouseover', function(e) {{
-                        if (l !== selectedLayer) {{
-                            l.setStyle({{ weight: 7, opacity: 1 }});
-                        }}
-                    }});
-                    l.on('mouseout', function(e) {{
-                        if (l !== selectedLayer) {{
-                            var color = f.properties.confidence_level === '高' ? '#9b59b6' : '#c0392b';
-                            l.setStyle({{ color: color, weight: 5, opacity: 0.8 }});
-                        }}
-                    }});
-                }}
-            }});
-            layers.risk.addTo(map);
-        }}
-
-        // 节点图层
-        if (layersData.nodes) {{
-            var nodesData = convertGeoJSON(JSON.parse(layersData.nodes));
-            stats.nodes = nodesData.features.length;
-            layers.nodes = L.geoJSON(nodesData, {{
-                pointToLayer: function(f, latlng) {{
-                    return L.circleMarker(latlng, {{
-                        radius: 5, fillColor: '#e74c3c', color: '#fff',
-                        weight: 1, opacity: 1, fillOpacity: 0.8
-                    }});
-                }},
-                onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'nodes')); }}
-            }});
-        }}
-
-        // 更新统计
-        var statsHtml = '';
-        if (stats.roads) statsHtml += '<div>🛣️ 道路段：' + stats.roads + ' 条</div>';
-        if (stats.pipes) statsHtml += '<div>🔵 管线：' + stats.pipes + ' 条</div>';
-        if (stats.matched_high !== undefined) statsHtml += '<div>🟢 匹配（高置信）：' + stats.matched_high + ' 条</div>';
-        if (stats.matched_low !== undefined) statsHtml += '<div>🟡 匹配（低置信）：' + stats.matched_low + ' 条</div>';
-        if (stats.risk_units) {{
-            statsHtml += '<div>🟣 风险单元：' + stats.risk_units + ' 个</div>';
-            statsHtml += '<div style="padding-left:20px;font-size:11px;">高置信：' + stats.risk_high + ' / 低置信：' + stats.risk_low + '</div>';
-        }}
-        if (stats.nodes) statsHtml += '<div>📍 节点：' + stats.nodes + ' 个</div>';
-        document.getElementById('stats').innerHTML = statsHtml;
-
-        // 图层控制
-        document.getElementById('layer-roads').onchange = function() {{
-            if (this.checked && layers.roads) map.addLayer(layers.roads);
-            else if (layers.roads) map.removeLayer(layers.roads);
-        }};
-        document.getElementById('layer-pipes').onchange = function() {{
-            if (this.checked && layers.pipes) map.addLayer(layers.pipes);
-            else if (layers.pipes) map.removeLayer(layers.pipes);
-        }};
-        document.getElementById('layer-matched').onchange = function() {{
-            if (this.checked && layers.matched) map.addLayer(layers.matched);
-            else if (layers.matched) map.removeLayer(layers.matched);
-        }};
-        document.getElementById('layer-matched-low').onchange = function() {{
-            if (this.checked && layers.matched_low) map.addLayer(layers.matched_low);
-            else if (layers.matched_low) map.removeLayer(layers.matched_low);
-        }};
-        document.getElementById('layer-risk').onchange = function() {{
-            if (this.checked && layers.risk) map.addLayer(layers.risk);
-            else if (layers.risk) map.removeLayer(layers.risk);
-        }};
-        document.getElementById('layer-nodes').onchange = function() {{
-            if (this.checked && layers.nodes) map.addLayer(layers.nodes);
-            else if (layers.nodes) map.removeLayer(layers.nodes);
-        }};
-
-        // 点击空白处取消选中
-        map.on('click', function(e) {{
-            if (!e.originalEvent.target.closest('.leaflet-interactive')) {{
-                closeDetailPanel();
-            }}
-        }});
-
-        // 自动缩放到数据范围
-        var allLayers = [];
-        if (layers.roads) allLayers.push(layers.roads);
-        if (layers.risk) allLayers.push(layers.risk);
-        if (allLayers.length > 0) {{
-            var group = L.featureGroup(allLayers);
-            map.fitBounds(group.getBounds().pad(0.1));
-        }}
+        var selectedLayer = null;
+        var highlightedRoad = null;
+        var roadsById = {{}};
+        function closeDetailPanel() {{ document.getElementById('detailPanel').style.display = 'none'; clearSelection(); }}
+        function clearSelection() {{ if (selectedLayer) {{ if (selectedLayer._originalStyle) {{ selectedLayer.setStyle(selectedLayer._originalStyle); }} selectedLayer = null; }} if (highlightedRoad) {{ highlightedRoad.setStyle({{ color: '#888', weight: 2, opacity: 0.7 }}); highlightedRoad = null; }} }}
+        function createRiskUnitDetail(props) {{ var html = '<table class="detail-table">'; html += '<tr class="section-title"><td colspan="2">📍 基本信息</td></tr>'; html += '<tr><td>单元ID</td><td>' + (props.risk_unit_id || '-') + '</td></tr>'; html += '<tr><td>单元名称</td><td>' + (props.risk_unit_name || '-') + '</td></tr>'; html += '<tr class="section-title"><td colspan="2">🛣️ 匹配道路</td></tr>'; html += '<tr><td>道路名称</td><td><strong>' + (props.matched_road_name || '-') + '</strong></td></tr>'; html += '<tr><td>路段ID</td><td>' + (props.matched_road_segment_id || '-') + '</td></tr>'; html += '<tr><td>路段描述</td><td>' + (props.matched_road_segment_name || '-') + '</td></tr>'; html += '<tr class="section-title"><td colspan="2">📌 位置信息（POI）</td></tr>'; var hasPoi = props.has_poi === '是'; html += '<tr><td>起点POI</td><td class="poi-info">' + (props.start_poi || '无') + '</td></tr>'; html += '<tr><td>终点POI</td><td class="poi-info">' + (props.end_poi || '无') + '</td></tr>'; html += '<tr><td>POI状态</td><td>' + (hasPoi ? '<span class="confidence-high">✓ 已获取</span>' : '<span class="confidence-low">✗ 未获取</span>') + '</td></tr>'; html += '<tr class="section-title"><td colspan="2">📊 管线统计</td></tr>'; html += '<tr><td>管线数量</td><td>' + (props.total_pipe_count || 0) + ' 条</td></tr>'; html += '<tr><td>管线总长</td><td>' + (props.total_pipe_length_m ? props.total_pipe_length_m.toFixed(1) : 0) + ' 米</td></tr>'; html += '<tr class="section-title"><td colspan="2">📈 匹配质量</td></tr>'; var confLevel = props.confidence_level; html += '<tr><td>置信度</td><td>' + (confLevel === '高' ? '<span class="confidence-high">高</span>' : '<span class="confidence-low">低</span>') + '</td></tr>'; html += '<tr><td>平均距离</td><td>' + (props.avg_distance_to_road_m ? props.avg_distance_to_road_m.toFixed(1) : '-') + ' 米</td></tr>'; html += '<tr><td>最大距离</td><td>' + (props.max_distance_to_road_m ? props.max_distance_to_road_m.toFixed(1) : '-') + ' 米</td></tr>'; html += '<tr><td>平均夹角</td><td>' + (props.avg_angle_to_road_deg ? props.avg_angle_to_road_deg.toFixed(1) : '-') + '°</td></tr>'; html += '</table>'; return html; }}
+        function onRiskUnitClick(e) {{ var layer = e.target; var props = layer.feature.properties; clearSelection(); layer._originalStyle = {{ color: props.confidence_level === '高' ? '#9b59b6' : '#c0392b', weight: 5, opacity: 0.8 }}; layer.setStyle({{ color: '#00ff00', weight: 8, opacity: 1 }}); selectedLayer = layer; var roadSegmentId = props.matched_road_segment_id; if (roadSegmentId && roadsById[roadSegmentId]) {{ highlightedRoad = roadsById[roadSegmentId]; highlightedRoad.setStyle({{ color: '#00ff00', weight: 6, opacity: 1 }}); highlightedRoad.bringToFront(); }} document.getElementById('detailContent').innerHTML = createRiskUnitDetail(props); document.getElementById('detailPanel').style.display = 'block'; layer.bringToFront(); }}
+        function createSimplePopup(props, type) {{ var html = '<div class="popup-content"><table>'; var fieldMap = {{ 'roads': {{'road_segment_id': '路段ID', 'segment_name': '路段名称', 'original_road_name': '道路名称'}}, 'pipes': {{'pipe_id': '管线ID', 'length_m': '长度(米)'}}, 'matched': {{'pipe_id': '管线ID', 'matched_road_segment_name': '匹配路段', 'distance_to_road_m': '距离(米)', 'angle_to_road_deg': '夹角(度)', 'confidence_level': '置信度'}}, 'nodes': {{'node_id': '节点ID', 'node_name': '节点名称', 'node_type': '类型', 'poi_name': 'POI名称'}} }}; var fields = fieldMap[type] || {{}}; for (var key in fields) {{ if (props[key] !== undefined && props[key] !== '' && props[key] !== null) {{ var val = props[key]; if (key === 'confidence_level') {{ val = val === '高' ? '<span class="confidence-high">高</span>' : '<span class="confidence-low">低</span>'; }} else if (typeof val === 'number') {{ val = val.toFixed(1); }} html += '<tr><td>' + fields[key] + '</td><td>' + val + '</td></tr>'; }} }} html += '</table></div>'; return html; }}
+        if (layersData.roads) {{ var roadsData = convertGeoJSON(JSON.parse(layersData.roads)); stats.roads = roadsData.features.length; layers.roads = L.geoJSON(roadsData, {{ style: {{ color: '#888', weight: 2, opacity: 0.7 }}, onEachFeature: function(f, l) {{ if (f.properties.road_segment_id) {{ roadsById[f.properties.road_segment_id] = l; }} l.bindPopup(createSimplePopup(f.properties, 'roads')); }} }}); layers.roads.addTo(map); }}
+        if (layersData.pipes) {{ var pipesData = convertGeoJSON(JSON.parse(layersData.pipes)); stats.pipes = pipesData.features.length; layers.pipes = L.geoJSON(pipesData, {{ style: {{ color: '#3498db', weight: 3, opacity: 0.8 }}, onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'pipes')); }} }}); }}
+        if (layersData.matched) {{ var matchedData = convertGeoJSON(JSON.parse(layersData.matched)); var highConf = {{ type: 'FeatureCollection', features: [] }}; var lowConf = {{ type: 'FeatureCollection', features: [] }}; matchedData.features.forEach(function(f) {{ if (f.properties.confidence_level === '高') {{ highConf.features.push(f); }} else {{ lowConf.features.push(f); }} }}); stats.matched_high = highConf.features.length; stats.matched_low = lowConf.features.length; layers.matched = L.geoJSON(highConf, {{ style: {{ color: '#27ae60', weight: 3, opacity: 0.9 }}, onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'matched')); }} }}); layers.matched_low = L.geoJSON(lowConf, {{ style: {{ color: '#f39c12', weight: 3, opacity: 0.9 }}, onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'matched')); }} }}); }}
+        if (layersData.risk_units) {{ var riskData = convertGeoJSON(JSON.parse(layersData.risk_units)); stats.risk_units = riskData.features.length; stats.risk_high = 0; stats.risk_low = 0; riskData.features.forEach(function(f) {{ if (f.properties.confidence_level === '高') stats.risk_high++; else stats.risk_low++; }}); layers.risk = L.geoJSON(riskData, {{ style: function(f) {{ var color = f.properties.confidence_level === '高' ? '#9b59b6' : '#c0392b'; return {{ color: color, weight: 5, opacity: 0.8 }}; }}, onEachFeature: function(f, l) {{ l.on('click', onRiskUnitClick); l.on('mouseover', function(e) {{ if (l !== selectedLayer) {{ l.setStyle({{ weight: 7, opacity: 1 }}); }} }}); l.on('mouseout', function(e) {{ if (l !== selectedLayer) {{ var color = f.properties.confidence_level === '高' ? '#9b59b6' : '#c0392b'; l.setStyle({{ color: color, weight: 5, opacity: 0.8 }}); }} }}); }} }}); layers.risk.addTo(map); }}
+        if (layersData.nodes) {{ var nodesData = convertGeoJSON(JSON.parse(layersData.nodes)); stats.nodes = nodesData.features.length; layers.nodes = L.geoJSON(nodesData, {{ pointToLayer: function(f, latlng) {{ return L.circleMarker(latlng, {{ radius: 5, fillColor: '#e74c3c', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.8 }}); }}, onEachFeature: function(f, l) {{ l.bindPopup(createSimplePopup(f.properties, 'nodes')); }} }}); }}
+        var statsHtml = ''; if (stats.roads) statsHtml += '<div>🛣️ 道路段：' + stats.roads + ' 条</div>'; if (stats.pipes) statsHtml += '<div>🔵 管线：' + stats.pipes + ' 条</div>'; if (stats.matched_high !== undefined) statsHtml += '<div>🟢 匹配（高置信）：' + stats.matched_high + ' 条</div>'; if (stats.matched_low !== undefined) statsHtml += '<div>🟡 匹配（低置信）：' + stats.matched_low + ' 条</div>'; if (stats.risk_units) {{ statsHtml += '<div>🟣 风险单元：' + stats.risk_units + ' 个</div>'; statsHtml += '<div style="padding-left:20px;font-size:11px;">高置信：' + stats.risk_high + ' / 低置信：' + stats.risk_low + '</div>'; }} if (stats.nodes) statsHtml += '<div>📍 节点：' + stats.nodes + ' 个</div>'; document.getElementById('stats').innerHTML = statsHtml;
+        document.getElementById('layer-roads').onchange = function() {{ if (this.checked && layers.roads) map.addLayer(layers.roads); else if (layers.roads) map.removeLayer(layers.roads); }};
+        document.getElementById('layer-pipes').onchange = function() {{ if (this.checked && layers.pipes) map.addLayer(layers.pipes); else if (layers.pipes) map.removeLayer(layers.pipes); }};
+        document.getElementById('layer-matched').onchange = function() {{ if (this.checked && layers.matched) map.addLayer(layers.matched); else if (layers.matched) map.removeLayer(layers.matched); }};
+        document.getElementById('layer-matched-low').onchange = function() {{ if (this.checked && layers.matched_low) map.addLayer(layers.matched_low); else if (layers.matched_low) map.removeLayer(layers.matched_low); }};
+        document.getElementById('layer-risk').onchange = function() {{ if (this.checked && layers.risk) map.addLayer(layers.risk); else if (layers.risk) map.removeLayer(layers.risk); }};
+        document.getElementById('layer-nodes').onchange = function() {{ if (this.checked && layers.nodes) map.addLayer(layers.nodes); else if (layers.nodes) map.removeLayer(layers.nodes); }};
+        map.on('click', function(e) {{ if (!e.originalEvent.target.closest('.leaflet-interactive')) {{ closeDetailPanel(); }} }});
+        var allLayers = []; if (layers.roads) allLayers.push(layers.roads); if (layers.risk) allLayers.push(layers.risk); if (allLayers.length > 0) {{ var group = L.featureGroup(allLayers); map.fitBounds(group.getBounds().pad(0.1)); }}
     </script>
 </body>
-</html>
-'''
+</html>'''
 
     # 写入文件
     with open(output_path, 'w', encoding='utf-8') as f:
@@ -3734,12 +3638,17 @@ def generate_visualization_html(output_path, roads_gdf=None, pipes_gdf=None,
 def main():
     """主函数"""
     print("=" * 80)
-    print("风险评估单元划分工具（含管线预处理+平行优先版）")
+    print("风险评估单元划分工具（含管线预处理+道路分割优化版）")
     print("=" * 80)
 
     print("\n📋 管线预处理参数：")
     print(f"  - 端点捕捉容差：{SNAP_TOLERANCE} 米（邻近端点会合并）")
     print(f"  - 间隙填补容差：{GAP_TOLERANCE} 米")
+
+    print("\n📋 道路分割参数：")
+    print(f"  - 管线采样间隔：{PIPELINE_SAMPLE_INTERVAL} 米")
+    print(f"  - 管线缓冲距离：{PIPELINE_BUFFER_DIST} 米")
+    print(f"  - 道路采样间隔：{ROAD_SAMPLE_INTERVAL} 米")
 
     print("\n📋 核心匹配参数：")
     print(f"  - 节点合并容差：{NODE_MERGE_TOLERANCE} 米")
@@ -3773,21 +3682,33 @@ def main():
         # 步骤0: 管线数据预处理（清洗）
         preprocessed_pipes_gdf = preprocess_pipelines(pipes_proj_gdf)
 
-        # 步骤1: 提取节点
-        nodes_gdf = extract_valid_intersections(roads_proj_gdf)
+        # 步骤1: 管线采样
+        pipe_samples_gdf = sample_pipelines(preprocessed_pipes_gdf)
 
-        # 步骤2: 拆分道路
-        split_roads_gdf = split_roads_by_valid_nodes(roads_proj_gdf, nodes_gdf)
+        # 步骤2: 筛选管线附近的道路
+        related_roads_gdf = filter_roads_near_pipelines(roads_proj_gdf, pipe_samples_gdf)
 
-        # 步骤2.5: 拆分管道（按管线交点和端点）
+        # 步骤3: 在道路交叉点处打断道路
+        broken_roads_gdf = break_roads_at_intersections(related_roads_gdf)
+
+        # 步骤4: 提取道路节点
+        nodes_gdf = extract_road_nodes(broken_roads_gdf)
+
+        # 步骤5: 道路采样
+        road_samples_gdf = sample_roads(related_roads_gdf)
+
+        # 步骤6: 创建道路段
+        split_roads_gdf = create_road_segments(broken_roads_gdf, nodes_gdf)
+
+        # 步骤7: 拆分管道（按管线交点和端点）
         split_pipes_gdf, pipe_nodes_gdf = split_pipelines(preprocessed_pipes_gdf)
 
-        # 步骤3: 匹配管线段和道路段（平行优先）
+        # 步骤8: 匹配管线段和道路段（平行优先）
         matched_pipes_gdf = match_pipelines_to_road_segments(split_pipes_gdf, split_roads_gdf)
 
-        # 步骤3.5: 收集管线相关的节点ID，只对这些节点调用POI
+        # 步骤8.5: 收集管线相关的节点ID，只对这些节点调用POI
         print("\n" + "=" * 80)
-        print("步骤3.5：识别管线相关节点")
+        print("步骤8.5：识别管线相关节点")
         print("=" * 80)
 
         # 从匹配结果中提取所有涉及的节点ID
@@ -3799,14 +3720,13 @@ def main():
         print(f"  - 总节点数：{len(nodes_gdf):,} 个")
         print(f"  - 过滤比例：{(1 - len(pipeline_related_node_ids) / len(nodes_gdf)) * 100:.1f}% 的节点被跳过")
 
-        # 只对管线相关节点调用POI
         # 只对管线相关节点调用POI（传入道路段用于补偿采样）
         nodes_gdf = enhance_nodes_with_poi(nodes_gdf, target_node_ids=pipeline_related_node_ids,
                                            split_roads_gdf=split_roads_gdf)
 
-        # 步骤3.6: 更新道路段和匹配结果的名称
+        # 步骤8.6: 更新道路段和匹配结果的名称
         print("\n" + "=" * 80)
-        print("步骤3.6：更新名称（含POI）")
+        print("步骤8.6：更新名称（含POI）")
         print("=" * 80)
 
         # 构建节点ID到新名称的映射
@@ -3842,7 +3762,7 @@ def main():
         )
         print(f"  ✅ 匹配结果名称已更新")
 
-        # 步骤4: 生成风险单元
+        # 步骤9: 生成风险单元
         risk_units_gdf = generate_risk_units_by_pipe_road(matched_pipes_gdf)
 
         # 转回经纬度
@@ -3856,17 +3776,37 @@ def main():
         split_pipes_gdf = split_pipes_gdf.to_crs("EPSG:4326")  # 拆分后管道
         matched_pipes_gdf = matched_pipes_gdf.to_crs("EPSG:4326")
         risk_units_gdf = risk_units_gdf.to_crs("EPSG:4326")
+        pipe_samples_gdf = pipe_samples_gdf.to_crs("EPSG:4326")  # 管线采样点
+        road_samples_gdf = road_samples_gdf.to_crs("EPSG:4326")  # 道路采样点
+        related_roads_gdf = related_roads_gdf.to_crs("EPSG:4326")  # 相关道路
+        broken_roads_gdf = broken_roads_gdf.to_crs("EPSG:4326")  # 打断后道路
 
         if len(risk_units_gdf) > 0:
             risk_units_gdf["center_lon"] = risk_units_gdf.geometry.centroid.x
             risk_units_gdf["center_lat"] = risk_units_gdf.geometry.centroid.y
 
         # 保存SHP
-        nodes_gdf.to_file(output_dir / OUTPUT_INTERSECTIONS, encoding='utf-8')
-        print(f"  ✅ 已保存：{OUTPUT_INTERSECTIONS}")
+        nodes_gdf.to_file(output_dir / OUTPUT_ROAD_NODES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_ROAD_NODES}")
 
         split_roads_gdf.to_file(output_dir / OUTPUT_SPLIT_ROADS, encoding='utf-8')
         print(f"  ✅ 已保存：{OUTPUT_SPLIT_ROADS}")
+
+        # 保存管线采样点
+        pipe_samples_gdf.to_file(output_dir / OUTPUT_PIPELINE_SAMPLES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_PIPELINE_SAMPLES}")
+
+        # 保存相关道路
+        related_roads_gdf.to_file(output_dir / OUTPUT_RELATED_ROADS, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_RELATED_ROADS}")
+
+        # 保存打断后道路
+        broken_roads_gdf.to_file(output_dir / OUTPUT_BROKEN_ROADS, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_BROKEN_ROADS}")
+
+        # 保存道路采样点
+        road_samples_gdf.to_file(output_dir / OUTPUT_ROAD_SAMPLES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_ROAD_SAMPLES}")
 
         # 保存原始管线
         pipes_proj_gdf.to_file(output_dir / OUTPUT_ORIGINAL_PIPES, encoding='utf-8')
@@ -3901,6 +3841,9 @@ def main():
         if invalid_pipe_save > 0:
             print(f"  ⚠️ 保存前过滤 {invalid_pipe_save} 条无效管线")
             matched_pipes_gdf = matched_pipes_gdf[valid_pipe_mask].copy()
+
+        matched_pipes_gdf.to_file(output_dir / OUTPUT_MATCHED_PIPELINES, encoding='utf-8')
+        print(f"  ✅ 已保存：{OUTPUT_MATCHED_PIPELINES}")
 
         # 保存风险单元前过滤无效几何
         def is_valid_geometry(geom):
@@ -4045,7 +3988,7 @@ def main():
                     "类型": "节点命名",
                     "ID": row["node_id"],
                     "名称": row["node_name"],
-                    "道路名称": row.get("real_road_names", ""),
+                    "道路名称": row.get("road_names", ""),
                     "路段描述": row.get("original_node_name", ""),
                     "原因": row.get("manual_check_reason", ""),
                     "中心经度": center_lon,
