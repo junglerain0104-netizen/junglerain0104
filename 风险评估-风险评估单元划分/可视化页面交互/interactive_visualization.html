@@ -1,0 +1,1192 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>🎮 交互式风险单元可视化</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: "Microsoft YaHei", "Segoe UI", sans-serif; 
+            display: flex;
+            background: #f0f2f5;
+        }
+        
+        /* 左侧参数控制面板 */
+        #control-panel {
+            width: 350px;
+            height: 100vh;
+            background: white;
+            overflow-y: auto;
+            box-shadow: 2px 0 10px rgba(0,0,0,0.1);
+            z-index: 1000;
+        }
+        
+        .panel-header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px;
+            text-align: center;
+        }
+        
+        .panel-header h1 {
+            font-size: 20px;
+            margin-bottom: 5px;
+        }
+        
+        .panel-header p {
+            font-size: 12px;
+            opacity: 0.9;
+        }
+        
+        .panel-body {
+            padding: 20px;
+        }
+        
+        /* 参数组 */
+        .param-group {
+            margin-bottom: 25px;
+            padding: 15px;
+            background: #f8f9fa;
+            border-radius: 10px;
+            border-left: 4px solid #667eea;
+        }
+        
+        .param-group h3 {
+            margin-bottom: 15px;
+            color: #2c3e50;
+            font-size: 15px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        
+        /* 参数项 */
+        .param-item {
+            margin-bottom: 15px;
+        }
+        
+        .param-item label {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 13px;
+            color: #555;
+            margin-bottom: 8px;
+        }
+        
+        .param-name {
+            font-weight: 500;
+        }
+        
+        .param-value {
+            font-weight: bold;
+            color: #667eea;
+            background: white;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+        }
+        
+        .param-item input[type="range"] {
+            width: 100%;
+            height: 6px;
+            margin-bottom: 8px;
+            border-radius: 3px;
+            outline: none;
+            -webkit-appearance: none;
+            background: #ddd;
+        }
+        
+        .param-item input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 16px;
+            height: 16px;
+            background: #667eea;
+            border-radius: 50%;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .param-item input[type="range"]::-webkit-slider-thumb:hover {
+            transform: scale(1.2);
+            box-shadow: 0 0 10px rgba(102, 126, 234, 0.5);
+        }
+        
+        .param-item input[type="number"] {
+            width: 100%;
+            padding: 8px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            font-size: 13px;
+            transition: border 0.2s;
+        }
+        
+        .param-item input[type="number"]:focus {
+            outline: none;
+            border-color: #667eea;
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+        
+        /* 按钮样式 */
+        .btn-container {
+            position: sticky;
+            bottom: 0;
+            background: white;
+            padding: 15px 20px;
+            box-shadow: 0 -2px 10px rgba(0,0,0,0.1);
+        }
+        
+        #calculate-btn {
+            width: 100%;
+            padding: 14px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 15px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.3s;
+            box-shadow: 0 4px 15px rgba(102, 126, 234, 0.3);
+        }
+        
+        #calculate-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px rgba(102, 126, 234, 0.4);
+        }
+        
+        #calculate-btn:active {
+            transform: translateY(0);
+        }
+        
+        #calculate-btn:disabled {
+            background: #95a5a6;
+            cursor: not-allowed;
+            transform: none;
+            box-shadow: none;
+        }
+        
+        .hint-box {
+            margin-top: 12px;
+            padding: 12px;
+            background: #fff3cd;
+            border-left: 4px solid #ffc107;
+            border-radius: 6px;
+            font-size: 11px;
+            color: #856404;
+            line-height: 1.5;
+        }
+        
+        /* 右侧地图容器 */
+        #map-container {
+            flex: 1;
+            height: 100vh;
+            position: relative;
+        }
+        
+        #map { 
+            width: 100%; 
+            height: 100%; 
+        }
+        
+        /* 统计信息面板 */
+        #stats-panel {
+            position: absolute;
+            top: 15px;
+            right: 15px;
+            background: white;
+            padding: 18px;
+            border-radius: 10px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.15);
+            z-index: 1000;
+            min-width: 250px;
+        }
+        
+        #stats-panel h4 {
+            margin-bottom: 12px;
+            color: #2c3e50;
+            font-size: 16px;
+            border-bottom: 2px solid #667eea;
+            padding-bottom: 8px;
+        }
+        
+        .stat-item {
+            font-size: 13px;
+            margin: 8px 0;
+            color: #555;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .stat-item strong {
+            color: #667eea;
+            font-size: 15px;
+        }
+        
+        /* 加载动画 */
+        .loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(255, 255, 255, 0.95);
+            display: none;
+            justify-content: center;
+            align-items: center;
+            z-index: 9999;
+            backdrop-filter: blur(5px);
+        }
+        
+        .loading-overlay.active {
+            display: flex;
+        }
+        
+        .loading-content {
+            text-align: center;
+        }
+        
+        .spinner {
+            width: 60px;
+            height: 60px;
+            border: 5px solid #f3f3f3;
+            border-top: 5px solid #667eea;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 20px;
+        }
+        
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        
+        .loading-text {
+            font-size: 18px;
+            color: #667eea;
+            font-weight: bold;
+            margin-bottom: 8px;
+        }
+        
+        .loading-subtext {
+            font-size: 13px;
+            color: #7f8c8d;
+        }
+        
+        /* 图层控制 */
+        .layer-control {
+            position: absolute;
+            top: 15px;
+            left: 15px;
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.15);
+            z-index: 1000;
+        }
+        
+        .layer-control h5 {
+            margin-bottom: 10px;
+            color: #2c3e50;
+            font-size: 13px;
+        }
+        
+        .layer-control label {
+            display: block;
+            margin: 6px 0;
+            font-size: 12px;
+            cursor: pointer;
+            color: #555;
+        }
+        
+        .layer-control input[type="checkbox"] {
+            margin-right: 6px;
+        }
+        
+        /* 预设面板 */
+        .preset-group {
+            margin-bottom: 20px;
+            padding: 15px;
+            background: #e8f4f8;
+            border-radius: 10px;
+            border-left: 4px solid #3498db;
+        }
+        
+        .preset-buttons {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        
+        .preset-btn {
+            flex: 1;
+            min-width: 80px;
+            padding: 8px 12px;
+            background: white;
+            border: 2px solid #3498db;
+            color: #3498db;
+            border-radius: 6px;
+            font-size: 12px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .preset-btn:hover {
+            background: #3498db;
+            color: white;
+        }
+        
+        /* 详情面板 */
+        #detail-panel {
+            position: absolute;
+            bottom: 15px;
+            left: 15px;
+            background: white;
+            padding: 18px;
+            border-radius: 10px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.15);
+            z-index: 1000;
+            min-width: 320px;
+            max-width: 400px;
+            max-height: 60vh;
+            overflow-y: auto;
+            display: none;
+        }
+        
+        #detail-panel.active {
+            display: block;
+            animation: slideIn 0.3s ease-out;
+        }
+        
+        @keyframes slideIn {
+            from {
+                transform: translateY(20px);
+                opacity: 0;
+            }
+            to {
+                transform: translateY(0);
+                opacity: 1;
+            }
+        }
+        
+        #detail-panel h4 {
+            margin-bottom: 12px;
+            color: #2c3e50;
+            font-size: 16px;
+            border-bottom: 2px solid #667eea;
+            padding-bottom: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .close-detail {
+            cursor: pointer;
+            font-size: 20px;
+            color: #999;
+            transition: color 0.2s;
+        }
+        
+        .close-detail:hover {
+            color: #333;
+        }
+        
+        .detail-table {
+            width: 100%;
+            font-size: 13px;
+        }
+        
+        .detail-table tr {
+            border-bottom: 1px solid #f0f0f0;
+        }
+        
+        .detail-table td {
+            padding: 8px 4px;
+        }
+        
+        .detail-table td:first-child {
+            font-weight: 500;
+            color: #666;
+            width: 100px;
+        }
+        
+        .detail-table td:last-child {
+            color: #333;
+        }
+        
+        .detail-type-badge {
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: bold;
+            margin-left: 8px;
+        }
+        
+        .badge-road {
+            background: #e8e8e8;
+            color: #666;
+        }
+        
+        .badge-pipe {
+            background: #d4edff;
+            color: #2980b9;
+        }
+        
+        .badge-risk {
+            background: #f3e5f5;
+            color: #8e44ad;
+        }
+        
+        .confidence-high {
+            color: #27ae60;
+            font-weight: bold;
+        }
+        
+        .confidence-low {
+            color: #e74c3c;
+            font-weight: bold;
+        }
+        
+        /* 高亮样式提示 */
+        .highlight-hint {
+            position: absolute;
+            top: 80px;
+            left: 15px;
+            background: rgba(102, 126, 234, 0.9);
+            color: white;
+            padding: 10px 15px;
+            border-radius: 6px;
+            font-size: 12px;
+            z-index: 1000;
+            display: none;
+            animation: fadeInOut 3s ease-in-out;
+        }
+        
+        .highlight-hint.active {
+            display: block;
+        }
+        
+        @keyframes fadeInOut {
+            0%, 100% { opacity: 0; }
+            10%, 90% { opacity: 1; }
+        }
+        
+        /* 响应式 */
+        @media (max-width: 768px) {
+            #control-panel {
+                width: 100%;
+                height: auto;
+                max-height: 50vh;
+            }
+            
+            body {
+                flex-direction: column;
+            }
+            
+            #map-container {
+                height: 50vh;
+            }
+            
+            #detail-panel {
+                left: 10px;
+                right: 10px;
+                max-width: none;
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- 左侧参数控制面板 -->
+    <div id="control-panel">
+        <div class="panel-header">
+            <h1>🎮 参数调整面板</h1>
+            <p>实时调整参数，动态查看效果</p>
+        </div>
+        
+        <div class="panel-body">
+            <!-- 参数预设 -->
+            <div class="preset-group">
+                <h3>⚡ 快速预设</h3>
+                <div class="preset-buttons">
+                    <button class="preset-btn" onclick="applyPreset('precise')">精确模式</button>
+                    <button class="preset-btn" onclick="applyPreset('balanced')">平衡模式</button>
+                    <button class="preset-btn" onclick="applyPreset('relaxed')">宽松模式</button>
+                </div>
+            </div>
+            
+            <!-- 节点合并参数 -->
+            <div class="param-group">
+                <h3>📍 节点合并参数</h3>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">节点合并容差</span>
+                        <span class="param-value"><span id="node-merge-value">2.0</span> 米</span>
+                    </label>
+                    <input type="range" id="node-merge-tolerance" 
+                           min="0.5" max="10" step="0.5" value="2.0" 
+                           oninput="updateValue('node-merge', this.value)">
+                    <input type="number" id="node-merge-input" 
+                           min="0.5" max="10" step="0.5" value="2.0"
+                           oninput="syncSlider('node-merge-tolerance', this.value)">
+                </div>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">弯折点角度阈值</span>
+                        <span class="param-value"><span id="angle-value">30</span> 度</span>
+                    </label>
+                    <input type="range" id="angle-threshold" 
+                           min="15" max="60" step="5" value="30"
+                           oninput="updateValue('angle', this.value)">
+                    <input type="number" id="angle-input" 
+                           min="15" max="60" step="5" value="30"
+                           oninput="syncSlider('angle-threshold', this.value)">
+                </div>
+            </div>
+            
+            <!-- 匹配参数 -->
+            <div class="param-group">
+                <h3>🎯 匹配参数</h3>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">最大匹配距离</span>
+                        <span class="param-value"><span id="match-dist-value">50</span> 米</span>
+                    </label>
+                    <input type="range" id="max-match-distance" 
+                           min="20" max="100" step="5" value="50"
+                           oninput="updateValue('match-dist', this.value)">
+                    <input type="number" id="match-dist-input" 
+                           min="20" max="100" step="5" value="50"
+                           oninput="syncSlider('max-match-distance', this.value)">
+                </div>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">平行判断阈值</span>
+                        <span class="param-value"><span id="parallel-value">30</span> 度</span>
+                    </label>
+                    <input type="range" id="parallel-threshold" 
+                           min="15" max="45" step="5" value="30"
+                           oninput="updateValue('parallel', this.value)">
+                    <input type="number" id="parallel-input" 
+                           min="15" max="45" step="5" value="30"
+                           oninput="syncSlider('parallel-threshold', this.value)">
+                </div>
+            </div>
+            
+            <!-- 预处理参数 -->
+            <div class="param-group">
+                <h3>🔧 预处理参数</h3>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">端点捕捉容差</span>
+                        <span class="param-value"><span id="snap-value">25</span> 米</span>
+                    </label>
+                    <input type="range" id="snap-tolerance" 
+                           min="10" max="50" step="5" value="25"
+                           oninput="updateValue('snap', this.value)">
+                    <input type="number" id="snap-input" 
+                           min="10" max="50" step="5" value="25"
+                           oninput="syncSlider('snap-tolerance', this.value)">
+                </div>
+                
+                <div class="param-item">
+                    <label>
+                        <span class="param-name">T型连接容差</span>
+                        <span class="param-value"><span id="gap-value">35</span> 米</span>
+                    </label>
+                    <input type="range" id="gap-tolerance" 
+                           min="20" max="60" step="5" value="35"
+                           oninput="updateValue('gap', this.value)">
+                    <input type="number" id="gap-input" 
+                           min="20" max="60" step="5" value="35"
+                           oninput="syncSlider('gap-tolerance', this.value)">
+                </div>
+            </div>
+        </div>
+        
+        <!-- 底部按钮区 -->
+        <div class="btn-container">
+            <button id="calculate-btn" onclick="recalculate()">
+                🔄 重新计算并更新地图
+            </button>
+            <div class="hint-box">
+                💡 <strong>提示：</strong>调整参数后点击按钮，系统将重新计算并实时更新地图显示
+            </div>
+        </div>
+    </div>
+    
+    <!-- 右侧地图区域 -->
+    <div id="map-container">
+        <div id="map"></div>
+        
+        <!-- 图层控制 -->
+        <div class="layer-control">
+            <h5>📑 图层控制</h5>
+            <label><input type="checkbox" id="layer-roads" checked onchange="toggleLayer('roads')"> 🛣️ 道路</label>
+            <label><input type="checkbox" id="layer-pipes" checked onchange="toggleLayer('pipes')"> 🔵 管线</label>
+            <label><input type="checkbox" id="layer-risk" checked onchange="toggleLayer('risk')"> 🟣 风险单元</label>
+        </div>
+        
+        <!-- 高亮提示 -->
+        <div class="highlight-hint" id="highlight-hint">
+            💡 点击地图要素可查看详情并高亮显示
+        </div>
+        
+        <!-- 详情面板 -->
+        <div id="detail-panel">
+            <h4>
+                <span id="detail-title">详细信息</span>
+                <span class="close-detail" onclick="closeDetailPanel()">✕</span>
+            </h4>
+            <div id="detail-content"></div>
+        </div>
+        
+        <!-- 统计信息面板 -->
+        <div id="stats-panel">
+            <h4>📊 统计信息</h4>
+            <div class="stat-item">
+                <span>道路段：</span>
+                <strong id="stat-roads">-</strong>
+            </div>
+            <div class="stat-item">
+                <span>匹配管线：</span>
+                <strong id="stat-pipes">-</strong>
+            </div>
+            <div class="stat-item">
+                <span>风险单元：</span>
+                <strong id="stat-units">-</strong>
+            </div>
+            <div class="stat-item">
+                <span>计算耗时：</span>
+                <strong id="stat-time">-</strong>
+            </div>
+        </div>
+        
+        <!-- 加载动画 -->
+        <div class="loading-overlay" id="loading-overlay">
+            <div class="loading-content">
+                <div class="spinner"></div>
+                <div class="loading-text">🚀 正在计算中...</div>
+                <div class="loading-subtext">请稍候，这可能需要10-30秒</div>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // ==================== 全局变量 ====================
+        const API_BASE = 'http://localhost:5000/api';
+        
+        var map = null;
+        var layers = {
+            roads: null,
+            pipes: null,
+            risk: null
+        };
+        
+        // 高亮相关
+        var highlightedLayer = null;  // 当前高亮的图层
+        var originalStyle = null;     // 原始样式
+        
+        // 默认样式配置
+        const styles = {
+            road: {
+                normal: { color: '#888', weight: 2, opacity: 0.7 },
+                highlight: { color: '#ff6b6b', weight: 5, opacity: 1 }
+            },
+            pipe_high: {
+                normal: { color: '#27ae60', weight: 3, opacity: 0.8 },
+                highlight: { color: '#00ff00', weight: 6, opacity: 1 }
+            },
+            pipe_low: {
+                normal: { color: '#f39c12', weight: 3, opacity: 0.8 },
+                highlight: { color: '#ff9f43', weight: 6, opacity: 1 }
+            },
+            risk_high: {
+                normal: { color: '#9b59b6', weight: 5, opacity: 0.8 },
+                highlight: { color: '#00d2ff', weight: 8, opacity: 1 }
+            },
+            risk_low: {
+                normal: { color: '#c0392b', weight: 5, opacity: 0.8 },
+                highlight: { color: '#ff00ff', weight: 8, opacity: 1 }
+            }
+        };
+        
+        // ==================== 地图初始化 ====================
+        function initMap() {
+            map = L.map('map').setView([25.5, 103.8], 14);
+            L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+                subdomains: ['1', '2', '3', '4'],
+                attribution: '© 高德地图'
+            }).addTo(map);
+            
+            // 点击地图空白处关闭详情面板
+            map.on('click', function(e) {
+                // 如果点击的不是要素，关闭详情面板
+                closeDetailPanel();
+            });
+        }
+        
+        // ==================== 参数控制 ====================
+        
+        // 更新显示值
+        function updateValue(prefix, value) {
+            document.getElementById(prefix + '-value').textContent = value;
+            document.getElementById(prefix + '-input').value = value;
+        }
+        
+        // 同步滑块
+        function syncSlider(sliderId, value) {
+            document.getElementById(sliderId).value = value;
+            const prefix = getPrefix(sliderId);
+            document.getElementById(prefix + '-value').textContent = value;
+        }
+        
+        function getPrefix(sliderId) {
+            const map = {
+                'node-merge-tolerance': 'node-merge',
+                'angle-threshold': 'angle',
+                'max-match-distance': 'match-dist',
+                'parallel-threshold': 'parallel',
+                'snap-tolerance': 'snap',
+                'gap-tolerance': 'gap'
+            };
+            return map[sliderId] || sliderId;
+        }
+        
+        // ==================== 参数预设 ====================
+        
+        const presets = {
+            precise: {
+                node_merge_tolerance: 1.0,
+                angle_threshold: 20,
+                max_match_distance: 30,
+                parallel_threshold: 20,
+                snap_tolerance: 15,
+                gap_tolerance: 25
+            },
+            balanced: {
+                node_merge_tolerance: 2.0,
+                angle_threshold: 30,
+                max_match_distance: 50,
+                parallel_threshold: 30,
+                snap_tolerance: 25,
+                gap_tolerance: 35
+            },
+            relaxed: {
+                node_merge_tolerance: 5.0,
+                angle_threshold: 45,
+                max_match_distance: 80,
+                parallel_threshold: 40,
+                snap_tolerance: 40,
+                gap_tolerance: 50
+            }
+        };
+        
+        function applyPreset(mode) {
+            const preset = presets[mode];
+            if (!preset) return;
+            
+            // 更新所有参数
+            updateValue('node-merge', preset.node_merge_tolerance);
+            document.getElementById('node-merge-tolerance').value = preset.node_merge_tolerance;
+            
+            updateValue('angle', preset.angle_threshold);
+            document.getElementById('angle-threshold').value = preset.angle_threshold;
+            
+            updateValue('match-dist', preset.max_match_distance);
+            document.getElementById('max-match-distance').value = preset.max_match_distance;
+            
+            updateValue('parallel', preset.parallel_threshold);
+            document.getElementById('parallel-threshold').value = preset.parallel_threshold;
+            
+            updateValue('snap', preset.snap_tolerance);
+            document.getElementById('snap-tolerance').value = preset.snap_tolerance;
+            
+            updateValue('gap', preset.gap_tolerance);
+            document.getElementById('gap-tolerance').value = preset.gap_tolerance;
+            
+            // 提示
+            alert(`✅ 已应用【${mode === 'precise' ? '精确' : mode === 'balanced' ? '平衡' : '宽松'}模式】预设参数`);
+        }
+        
+        // ==================== 计算函数 ====================
+        
+        async function recalculate() {
+            // 1. 收集参数
+            const params = {
+                node_merge_tolerance: parseFloat(document.getElementById('node-merge-tolerance').value),
+                angle_threshold: parseFloat(document.getElementById('angle-threshold').value),
+                max_match_distance: parseFloat(document.getElementById('max-match-distance').value),
+                parallel_threshold: parseFloat(document.getElementById('parallel-threshold').value),
+                snap_tolerance: parseFloat(document.getElementById('snap-tolerance').value),
+                gap_tolerance: parseFloat(document.getElementById('gap-tolerance').value)
+            };
+            
+            console.log('发送计算请求，参数：', params);
+            
+            // 2. 显示加载动画
+            document.getElementById('loading-overlay').classList.add('active');
+            document.getElementById('calculate-btn').disabled = true;
+            
+            const startTime = Date.now();
+            
+            try {
+                // 3. 发送请求到后端
+                const response = await fetch(`${API_BASE}/calculate`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(params)
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    console.log('✓ 计算成功', result.stats);
+                    
+                    // 4. 更新地图
+                    updateMapLayers(result.data);
+                    
+                    // 5. 更新统计信息
+                    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+                    document.getElementById('stat-roads').textContent = result.stats.road_count;
+                    document.getElementById('stat-pipes').textContent = result.stats.pipe_count;
+                    document.getElementById('stat-units').textContent = result.stats.risk_unit_count;
+                    document.getElementById('stat-time').textContent = elapsed + ' 秒';
+                    
+                    // 6. 提示成功
+                    showNotification('✅ 计算完成！地图已更新', 'success');
+                } else {
+                    console.error('✗ 计算失败:', result.error);
+                    showNotification('❌ 计算失败：' + result.error, 'error');
+                }
+                
+            } catch (error) {
+                console.error('✗ 请求失败:', error);
+                showNotification('❌ 请求失败：' + error.message + '\n请确保后端服务器已启动！', 'error');
+            } finally {
+                // 7. 隐藏加载动画
+                document.getElementById('loading-overlay').classList.remove('active');
+                document.getElementById('calculate-btn').disabled = false;
+            }
+        }
+        
+        // ==================== 高亮和详情显示 ====================
+        
+        // 清除高亮
+        function clearHighlight() {
+            if (highlightedLayer && originalStyle) {
+                highlightedLayer.setStyle(originalStyle);
+                highlightedLayer = null;
+                originalStyle = null;
+            }
+        }
+        
+        // 高亮图层
+        function highlightFeature(layer, feature, type) {
+            // 清除之前的高亮
+            clearHighlight();
+            
+            // 保存原始样式
+            originalStyle = {
+                color: layer.options.color,
+                weight: layer.options.weight,
+                opacity: layer.options.opacity
+            };
+            
+            // 应用高亮样式
+            let highlightStyle;
+            if (type === 'road') {
+                highlightStyle = styles.road.highlight;
+            } else if (type === 'pipe') {
+                const conf = feature.properties.confidence_level;
+                highlightStyle = conf === '高' ? styles.pipe_high.highlight : styles.pipe_low.highlight;
+            } else if (type === 'risk') {
+                const conf = feature.properties.confidence_level;
+                highlightStyle = conf === '高' ? styles.risk_high.highlight : styles.risk_low.highlight;
+            }
+            
+            layer.setStyle(highlightStyle);
+            layer.bringToFront();
+            highlightedLayer = layer;
+            
+            // 显示详情面板
+            showDetailPanel(feature, type);
+        }
+        
+        // 显示详情面板
+        function showDetailPanel(feature, type) {
+            const props = feature.properties;
+            let title = '';
+            let badge = '';
+            let content = '';
+            
+            if (type === 'road') {
+                title = '🛣️ 道路段详情';
+                badge = '<span class="detail-type-badge badge-road">道路</span>';
+                content = `
+                    <table class="detail-table">
+                        <tr><td>路段ID</td><td>${props.road_segment_id || '-'}</td></tr>
+                        <tr><td>路段名称</td><td><strong>${props.segment_name || '-'}</strong></td></tr>
+                        <tr><td>原始道路名</td><td>${props.original_road_name || '-'}</td></tr>
+                        <tr><td>起点节点</td><td>${props.start_node_name || '-'}</td></tr>
+                        <tr><td>终点节点</td><td>${props.end_node_name || '-'}</td></tr>
+                        <tr><td>长度</td><td>${props.segment_length_m ? props.segment_length_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>匹配状态</td><td>${props.match_status || '-'}</td></tr>
+                    </table>
+                `;
+            } else if (type === 'pipe') {
+                title = '🔵 管线详情';
+                badge = '<span class="detail-type-badge badge-pipe">管线</span>';
+                const confClass = props.confidence_level === '高' ? 'confidence-high' : 'confidence-low';
+                content = `
+                    <table class="detail-table">
+                        <tr><td>管线ID</td><td><strong>${props.pipe_id || '-'}</strong></td></tr>
+                        <tr><td>管线长度</td><td>${props.pipe_length_m ? props.pipe_length_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>匹配道路</td><td><strong>${props.matched_original_road_name || '-'}</strong></td></tr>
+                        <tr><td>路段位置</td><td>${props.matched_road_segment_name || '-'}</td></tr>
+                        <tr><td>起点节点</td><td>${props.matched_start_node_name || '-'}</td></tr>
+                        <tr><td>终点节点</td><td>${props.matched_end_node_name || '-'}</td></tr>
+                        <tr><td>距离道路</td><td>${props.distance_to_road_m ? props.distance_to_road_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>夹角</td><td>${props.angle_to_road_deg ? props.angle_to_road_deg.toFixed(1) + ' 度' : '-'}</td></tr>
+                        <tr><td>置信度</td><td><span class="${confClass}">${props.confidence_level || '-'}</span></td></tr>
+                    </table>
+                `;
+            } else if (type === 'risk') {
+                title = '🟣 风险单元详情';
+                badge = '<span class="detail-type-badge badge-risk">风险单元</span>';
+                const confClass = props.confidence_level === '高' ? 'confidence-high' : 'confidence-low';
+                content = `
+                    <table class="detail-table">
+                        <tr><td>单元ID</td><td>${props.risk_unit_id || '-'}</td></tr>
+                        <tr><td>单元名称</td><td><strong>${props.risk_unit_name || '-'}</strong></td></tr>
+                        <tr><td>道路名称</td><td><strong>${props.matched_road_name || '-'}</strong></td></tr>
+                        <tr><td>路段位置</td><td>${props.matched_road_segment_name || '-'}</td></tr>
+                        <tr><td>起点POI</td><td>${props.start_poi || '无'}</td></tr>
+                        <tr><td>终点POI</td><td>${props.end_poi || '无'}</td></tr>
+                        <tr><td>管线数量</td><td><strong>${props.total_pipe_count || 0} 条</strong></td></tr>
+                        <tr><td>管线总长</td><td>${props.total_pipe_length_m ? props.total_pipe_length_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>平均距离</td><td>${props.avg_distance_to_road_m ? props.avg_distance_to_road_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>最大距离</td><td>${props.max_distance_to_road_m ? props.max_distance_to_road_m.toFixed(1) + ' 米' : '-'}</td></tr>
+                        <tr><td>平均夹角</td><td>${props.avg_angle_to_road_deg ? props.avg_angle_to_road_deg.toFixed(1) + ' 度' : '-'}</td></tr>
+                        <tr><td>置信度</td><td><span class="${confClass}">${props.confidence_level || '-'}</span></td></tr>
+                    </table>
+                `;
+            }
+            
+            document.getElementById('detail-title').innerHTML = title + badge;
+            document.getElementById('detail-content').innerHTML = content;
+            document.getElementById('detail-panel').classList.add('active');
+        }
+        
+        // 关闭详情面板
+        function closeDetailPanel() {
+            document.getElementById('detail-panel').classList.remove('active');
+            clearHighlight();
+        }
+        
+        // ==================== 地图更新 ====================
+        
+        function updateMapLayers(data) {
+            console.log('更新地图图层...');
+            
+            // 清除旧图层和高亮
+            clearHighlight();
+            closeDetailPanel();
+            if (layers.roads) map.removeLayer(layers.roads);
+            if (layers.pipes) map.removeLayer(layers.pipes);
+            if (layers.risk) map.removeLayer(layers.risk);
+            
+            // 添加新图层 - 道路
+            if (data.roads && document.getElementById('layer-roads').checked) {
+                layers.roads = L.geoJSON(data.roads, {
+                    style: styles.road.normal,
+                    onEachFeature: function(feature, layer) {
+                        // 点击事件
+                        layer.on('click', function(e) {
+                            L.DomEvent.stopPropagation(e);
+                            highlightFeature(layer, feature, 'road');
+                        });
+                        
+                        // 悬停效果
+                        layer.on('mouseover', function() {
+                            if (layer !== highlightedLayer) {
+                                layer.setStyle({ weight: 4, opacity: 1 });
+                            }
+                        });
+                        layer.on('mouseout', function() {
+                            if (layer !== highlightedLayer) {
+                                layer.setStyle(styles.road.normal);
+                            }
+                        });
+                        
+                        // 简单弹窗
+                        layer.bindPopup(`
+                            <strong>道路:</strong> ${feature.properties.segment_name}<br>
+                            <em>点击查看详情</em>
+                        `);
+                    }
+                }).addTo(map);
+                console.log('  ✓ 道路图层已更新');
+            }
+            
+            // 添加新图层 - 管线
+            if (data.matched_pipes && document.getElementById('layer-pipes').checked) {
+                layers.pipes = L.geoJSON(data.matched_pipes, {
+                    style: function(feature) {
+                        const confidence = feature.properties.confidence_level;
+                        return confidence === '高' ? styles.pipe_high.normal : styles.pipe_low.normal;
+                    },
+                    onEachFeature: function(feature, layer) {
+                        // 点击事件
+                        layer.on('click', function(e) {
+                            L.DomEvent.stopPropagation(e);
+                            highlightFeature(layer, feature, 'pipe');
+                        });
+                        
+                        // 悬停效果
+                        layer.on('mouseover', function() {
+                            if (layer !== highlightedLayer) {
+                                layer.setStyle({ weight: 5, opacity: 1 });
+                            }
+                        });
+                        layer.on('mouseout', function() {
+                            if (layer !== highlightedLayer) {
+                                const confidence = feature.properties.confidence_level;
+                                layer.setStyle(confidence === '高' ? styles.pipe_high.normal : styles.pipe_low.normal);
+                            }
+                        });
+                        
+                        // 简单弹窗
+                        layer.bindPopup(`
+                            <strong>管线ID:</strong> ${feature.properties.pipe_id}<br>
+                            <strong>道路:</strong> ${feature.properties.matched_original_road_name}<br>
+                            <em>点击查看详情</em>
+                        `);
+                    }
+                }).addTo(map);
+                console.log('  ✓ 管线图层已更新');
+            }
+            
+            // 添加新图层 - 风险单元
+            if (data.risk_units && document.getElementById('layer-risk').checked) {
+                layers.risk = L.geoJSON(data.risk_units, {
+                    style: function(feature) {
+                        const confidence = feature.properties.confidence_level;
+                        return confidence === '高' ? styles.risk_high.normal : styles.risk_low.normal;
+                    },
+                    onEachFeature: function(feature, layer) {
+                        // 点击事件
+                        layer.on('click', function(e) {
+                            L.DomEvent.stopPropagation(e);
+                            highlightFeature(layer, feature, 'risk');
+                        });
+                        
+                        // 悬停效果
+                        layer.on('mouseover', function() {
+                            if (layer !== highlightedLayer) {
+                                layer.setStyle({ weight: 7, opacity: 1 });
+                            }
+                        });
+                        layer.on('mouseout', function() {
+                            if (layer !== highlightedLayer) {
+                                const confidence = feature.properties.confidence_level;
+                                layer.setStyle(confidence === '高' ? styles.risk_high.normal : styles.risk_low.normal);
+                            }
+                        });
+                        
+                        // 简单弹窗
+                        layer.bindPopup(`
+                            <strong>风险单元:</strong> ${feature.properties.risk_unit_name}<br>
+                            <strong>道路:</strong> ${feature.properties.matched_road_name}<br>
+                            <em>点击查看详情</em>
+                        `);
+                    }
+                }).addTo(map);
+                console.log('  ✓ 风险单元图层已更新');
+                
+                // 自动缩放到结果
+                map.fitBounds(layers.risk.getBounds().pad(0.1));
+            }
+            
+            // 显示提示
+            const hint = document.getElementById('highlight-hint');
+            hint.classList.add('active');
+            setTimeout(() => {
+                hint.classList.remove('active');
+            }, 3000);
+        }
+        
+        // 图层开关
+        function toggleLayer(layerName) {
+            const layer = layers[layerName];
+            const checked = document.getElementById(`layer-${layerName}`).checked;
+            
+            if (layer) {
+                if (checked) {
+                    map.addLayer(layer);
+                } else {
+                    map.removeLayer(layer);
+                }
+            }
+        }
+        
+        // ==================== 通知提示 ====================
+        
+        function showNotification(message, type = 'info') {
+            alert(message);  // 简化版，可以替换为更美观的通知组件
+        }
+        
+        // ==================== 页面初始化 ====================
+        
+        window.onload = function() {
+            console.log('='.repeat(60));
+            console.log('🎮 交互式可视化界面启动');
+            console.log('='.repeat(60));
+            
+            // 初始化地图
+            initMap();
+            console.log('✓ 地图初始化完成');
+            
+            // 检查服务器状态
+            fetch(`${API_BASE}/status`)
+                .then(response => response.json())
+                .then(result => {
+                    if (result.success && result.data_loaded) {
+                        console.log('✓ 服务器连接正常');
+                        console.log(`  道路数据：${result.road_count} 条`);
+                        console.log(`  管线数据：${result.pipe_count} 条`);
+                        showNotification('✅ 服务器连接成功！\n可以开始调整参数并计算', 'success');
+                    } else {
+                        console.warn('⚠️ 服务器未加载数据');
+                        showNotification('⚠️ 服务器已连接，但数据未加载\n正在尝试加载数据...', 'warning');
+                        
+                        // 尝试加载数据
+                        fetch(`${API_BASE}/load_data`)
+                            .then(r => r.json())
+                            .then(r => {
+                                if (r.success) {
+                                    console.log('✓ 数据加载成功');
+                                    showNotification('✅ 数据加载成功！', 'success');
+                                }
+                            });
+                    }
+                })
+                .catch(error => {
+                    console.error('✗ 服务器连接失败:', error);
+                    showNotification('❌ 无法连接到服务器！\n\n请确保后端服务已启动：\npython interactive_server.py', 'error');
+                });
+        };
+    </script>
+</body>
+</html>
+
