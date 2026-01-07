@@ -214,8 +214,8 @@ def generate_separated_coordinates_table(detailed_df, input_file):
 
 # 使用示例
 if __name__ == "__main__":
-    input_excel = r"E:\0_inspur\1008YunNan\251227燃气\qujing_pipeline_202512271506.xlsx"
-    output_excel = r"E:\0_inspur\1008YunNan\251227燃气\qujing_pipeline_202512271506_单条.xlsx"
-    output_detailed_excel = r"E:\0_inspur\1008YunNan\251227燃气\qujing_pipeline_202512271506_详细拆分.xlsx"
+    input_excel = r"E:\0_inspur\0023xintian\新田燃气\燃气匹配结果-添加信息之后-全量.xlsx"
+    output_excel = r"E:\0_inspur\0023xintian\新田燃气\燃气匹配结果-添加信息之后-全量_单条.xlsx"
+    output_detailed_excel = r"E:\0_inspur\0023xintian\新田燃气\燃气匹配结果-添加信息之后-全量_详细拆分.xlsx"
 
     split_multi_line_z(input_excel, output_excel, output_detailed_excel)
