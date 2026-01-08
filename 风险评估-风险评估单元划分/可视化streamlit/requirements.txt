@@ -1,0 +1,29 @@
+# Streamlit 界面必需
+streamlit>=1.28.0
+streamlit-folium>=0.15.0
+
+# 地理空间数据处理
+geopandas>=0.14.0
+shapely>=2.0.0
+fiona>=1.9.0
+pyproj>=3.6.0
+
+# 数据处理
+pandas>=2.0.0
+numpy>=1.24.0
+
+# 可视化
+folium>=0.14.0
+matplotlib>=3.7.0
+
+# 网络和图论（如果用到）
+networkx>=3.1
+
+# 并查集等数据结构（如果用到）
+# scipy>=1.11.0
+
+# HTTP请求（POI功能需要）
+requests>=2.31.0
+
+# 其他工具
+tqdm>=4.65.0
