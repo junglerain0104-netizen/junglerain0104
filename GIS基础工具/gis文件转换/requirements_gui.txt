@@ -1,0 +1,23 @@
+# 地理空间数据格式转换工具 - GUI版本依赖包
+
+# 核心依赖
+pandas>=1.5.0
+geopandas>=0.12.0
+shapely>=2.0.0
+fiona>=1.9.0
+
+# Excel支持
+openpyxl>=3.0.0
+
+# 地图可视化
+folium>=0.14.0
+
+# 可选：更多格式支持
+pyarrow>=10.0.0  # Parquet格式
+# GDAL>=3.0.0    # 如果需要更多格式支持（如GML、KML等）
+
+# 注意事项：
+# 1. Windows用户建议使用Anaconda安装geopandas
+# 2. 如果安装GDAL遇到问题，可以从 https://www.lfd.uci.edu/~gohlke/pythonlibs/ 下载预编译包
+# 3. 天地图预览需要申请天地图API密钥（免费）：https://console.tianditu.gov.cn/
+
