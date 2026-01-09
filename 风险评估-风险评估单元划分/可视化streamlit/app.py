@@ -41,12 +41,11 @@ generate_risk_units_by_pipe_road = script_module.generate_risk_units_by_pipe_roa
 generate_visualization_html = script_module.generate_visualization_html
 filter_roads_near_pipelines = script_module.filter_roads_near_pipelines
 
-
 # 创建编辑模式HTML生成函数
 
 def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=None,
-                                        matched_pipes_gdf=None, risk_units_gdf=None,
-                                        nodes_gdf=None):
+                                         matched_pipes_gdf=None, risk_units_gdf=None,
+                                         nodes_gdf=None):
     """
     增强版可视化 - 集成编辑模式
     保留所有原始功能，添加拆分/合并/改名功能
@@ -167,7 +166,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         body {{ font-family: "Microsoft YaHei", sans-serif; }}
         #map {{ width: 100%; height: 100vh; }}
-
+        
         /* 原始面板样式 */
         .info-panel {{
             position: absolute; top: 10px; right: 10px; z-index: 1000;
@@ -184,7 +183,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         .legend-circle {{ width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }}
         .filter-section {{ margin-top: 15px; padding-top: 15px; border-top: 1px solid #eee; }}
         .filter-section label {{ display: block; margin: 5px 0; font-size: 13px; cursor: pointer; }}
-
+        
         /* 编辑模式开关 */
         .edit-mode-toggle {{
             margin-top: 15px; padding-top: 15px; border-top: 2px solid #3498db;
@@ -196,7 +195,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         }}
         .btn-edit-on {{ background: #27ae60; color: white; }}
         .btn-edit-off {{ background: #e74c3c; color: white; }}
-
+        
         /* 编辑工具 */
         .edit-tools {{
             display: none; margin-top: 10px; padding-top: 10px; border-top: 1px solid #eee;
@@ -211,7 +210,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         .btn-merge {{ background: #9b59b6; color: white; }}
         .btn-clear {{ background: #95a5a6; color: white; }}
         .edit-info {{ background: #ecf0f1; padding: 8px; border-radius: 4px; margin: 8px 0; font-size: 11px; }}
-
+        
         /* 详情面板 */
         .detail-panel {{
             position: absolute; top: 10px; left: 10px; z-index: 1000;
@@ -228,7 +227,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         .section-title {{ background: #f5f5f5; font-weight: bold; color: #333; }}
         .confidence-high {{ color: #27ae60; font-weight: bold; }}
         .confidence-low {{ color: #e74c3c; font-weight: bold; }}
-
+        
         /* 编辑面板 */
         .edit-panel {{
             position: absolute; bottom: 10px; right: 10px; z-index: 1000;
@@ -244,12 +243,12 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
 </head>
 <body>
     <div id="map"></div>
-
+    
     <!-- 右侧信息面板 -->
     <div class="info-panel">
         <h3>🗺️ 管线风险单元可视化</h3>
         <div class="stats" id="stats"></div>
-
+        
         <div class="filter-section">
             <strong>图层控制</strong>
             <label><input type="checkbox" id="layer-roads" checked> 🛣️ 道路</label>
@@ -259,7 +258,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             <label><input type="checkbox" id="layer-risk" checked> 🟣 风险单元</label>
             <label><input type="checkbox" id="layer-nodes"> 📍 节点</label>
         </div>
-
+        
         <div class="legend">
             <strong>图例</strong>
             <div class="legend-item"><div class="legend-color" style="background:#888"></div>道路</div>
@@ -269,31 +268,32 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             <div class="legend-item"><div class="legend-color" style="background:#9b59b6; height:8px"></div>风险单元（高置信）</div>
             <div class="legend-item"><div class="legend-color" style="background:#c0392b; height:8px"></div>风险单元（低置信）</div>
         </div>
-
+        
         <!-- 编辑模式开关 -->
         <div class="edit-mode-toggle">
             <strong>✏️ 编辑模式</strong>
             <button class="toggle-btn btn-edit-on" id="toggleEditMode" onclick="toggleEditMode()">开启编辑模式</button>
-
+            
             <div class="edit-tools" id="editTools">
                 <button class="btn-rename" onclick="startRenameMode()">✏️ 改名风险单元</button>
                 <button class="btn-split" onclick="startSplitMode()">🔪 拆分风险单元</button>
                 <button class="btn-merge" onclick="mergeRiskUnits()">🔗 合并风险单元</button>
                 <button class="btn-clear" onclick="clearEditSelection()">✕ 清除选择</button>
+                <button class="btn-export" onclick="exportEditLog()">💾 导出编辑日志</button>
                 <div class="edit-info">
-                    <div>已选: <span id="editSelectedCount">0</span> 个</div>
+                    <div id="editSelectedCount">已选: 0 个</div>
                     <div>模式: <span id="editCurrentMode">查看</span></div>
                 </div>
             </div>
         </div>
     </div>
-
+    
     <!-- 左侧详情面板 -->
     <div class="detail-panel" id="detailPanel">
         <h4><span>📋 风险单元详情</span><span class="close-btn" onclick="closeDetailPanel()">✕</span></h4>
         <div id="detailContent"></div>
     </div>
-
+    
     <!-- 底部编辑面板 -->
     <div class="edit-panel" id="editPanel">
         <h4>✏️ 编辑风险单元</h4>
@@ -309,7 +309,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         <button class="btn-rename" onclick="saveRename()">💾 保存</button>
         <button class="btn-clear" onclick="closeEditPanel()">✕ 关闭</button>
     </div>
-
+    
     <script>
         // 坐标转换函数
         var PI = 3.1415926535897932384626;
@@ -321,7 +321,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         function wgs84ToGcj02(lng, lat) {{ if (outOfChina(lng, lat)) return [lng, lat]; var dLat = transformLat(lng - 105.0, lat - 35.0); var dLng = transformLng(lng - 105.0, lat - 35.0); var radLat = lat / 180.0 * PI; var magic = Math.sin(radLat); magic = 1 - ee * magic * magic; var sqrtMagic = Math.sqrt(magic); dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * PI); dLng = (dLng * 180.0) / (a / sqrtMagic * Math.cos(radLat) * PI); return [lng + dLng, lat + dLat]; }}
         function convertGeoJSON(geojson) {{ if (!geojson || !geojson.features) return geojson; geojson.features.forEach(function(feature) {{ if (feature.geometry) {{ convertGeometry(feature.geometry); }} }}); return geojson; }}
         function convertGeometry(geom) {{ if (geom.type === 'Point') {{ var converted = wgs84ToGcj02(geom.coordinates[0], geom.coordinates[1]); geom.coordinates = converted; }} else if (geom.type === 'LineString') {{ geom.coordinates = geom.coordinates.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }} else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {{ geom.coordinates = geom.coordinates.map(function(ring) {{ return ring.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }}); }} else if (geom.type === 'MultiPolygon') {{ geom.coordinates = geom.coordinates.map(function(polygon) {{ return polygon.map(function(ring) {{ return ring.map(function(coord) {{ return wgs84ToGcj02(coord[0], coord[1]); }}); }}); }}); }} }}
-
+        
         // 初始化地图
         var centerConverted = wgs84ToGcj02({center_lon}, {center_lat});
         var map = L.map('map').setView([centerConverted[1], centerConverted[0]], 14);
@@ -329,7 +329,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             subdomains: ['1', '2', '3', '4'],
             attribution: '© 高德地图'
         }}).addTo(map);
-
+        
         // 数据和状态
         var layersData = {json.dumps(layers_data)};
         var layers = {{}};
@@ -337,20 +337,28 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         var selectedLayer = null;
         var highlightedRoad = null;
         var roadsById = {{}};
-
+        
         // 编辑模式状态
         var editMode = false;
         var editSubMode = 'view';  // 'view', 'rename', 'split'
         var editSelectedRisks = [];
         var editRiskLayers = {{}};
         var editingRisk = null;
-
+        
+        // 编辑历史记录
+        var editHistory = {{
+            renames: [],      // {{id, old_name, new_name, confidence}}
+            splits: [],       // {{id, lat, lng, timestamp}}
+            merges: [],       // {{ids: [], new_name, timestamp}}
+            deletions: []     // {{id, timestamp}}
+        }};
+        
         // ============ 原始功能 ============
         function closeDetailPanel() {{
             document.getElementById('detailPanel').style.display = 'none';
             clearSelection();
         }}
-
+        
         function clearSelection() {{
             if (selectedLayer) {{
                 if (selectedLayer._originalStyle) {{
@@ -363,7 +371,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 highlightedRoad = null;
             }}
         }}
-
+        
         function createRiskUnitDetail(props) {{
             var html = '<table class="detail-table">';
             html += '<tr class="section-title"><td colspan="2">📍 基本信息</td></tr>';
@@ -381,13 +389,13 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             html += '</table>';
             return html;
         }}
-
+        
         function onRiskUnitClick(e) {{
             if (editMode) {{
                 handleEditModeClick(e);
                 return;
             }}
-
+            
             // 原始查看模式
             var layer = e.target;
             var props = layer.feature.properties;
@@ -399,25 +407,25 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }};
             layer.setStyle({{ color: '#00ff00', weight: 8, opacity: 1 }});
             selectedLayer = layer;
-
+            
             var roadSegmentId = props.matched_road_segment_id;
             if (roadSegmentId && roadsById[roadSegmentId]) {{
                 highlightedRoad = roadsById[roadSegmentId];
                 highlightedRoad.setStyle({{ color: '#00ff00', weight: 6, opacity: 1 }});
                 highlightedRoad.bringToFront();
             }}
-
+            
             document.getElementById('detailContent').innerHTML = createRiskUnitDetail(props);
             document.getElementById('detailPanel').style.display = 'block';
             layer.bringToFront();
         }}
-
+        
         // ============ 编辑模式功能 ============
         function toggleEditMode() {{
             editMode = !editMode;
             var btn = document.getElementById('toggleEditMode');
             var tools = document.getElementById('editTools');
-
+            
             if (editMode) {{
                 btn.textContent = '关闭编辑模式';
                 btn.className = 'toggle-btn btn-edit-off';
@@ -432,12 +440,12 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 document.getElementById('editCurrentMode').textContent = '查看';
             }}
         }}
-
+        
         function handleEditModeClick(e) {{
             var layer = e.target;
             var props = layer.feature.properties;
             var riskId = props.risk_unit_id;
-
+            
             if (editSubMode === 'rename') {{
                 // 改名模式 - 点击后弹出编辑面板
                 editingRisk = {{ id: riskId, layer: layer, props: props }};
@@ -467,7 +475,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 toggleRiskSelection(riskId, layer);
             }}
         }}
-
+        
         function toggleRiskSelection(riskId, layer) {{
             var idx = editSelectedRisks.indexOf(riskId);
             if (idx > -1) {{
@@ -485,14 +493,14 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }}
             document.getElementById('editSelectedCount').textContent = editSelectedRisks.length;
         }}
-
+        
         function startRenameMode() {{
             editSubMode = 'rename';
             document.getElementById('editCurrentMode').textContent = '改名';
             clearEditSelection();
             alert('💡 改名模式已启动\\n\\n请点击任意风险单元进行改名');
         }}
-
+        
         function startSplitMode() {{
             if (editSelectedRisks.length !== 1) {{
                 alert('❌ 请先选择一个风险单元！');
@@ -502,14 +510,23 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             document.getElementById('editCurrentMode').textContent = '拆分';
             alert('💡 拆分模式已启动\\n\\n请在选中的风险单元上点击位置进行拆分');
         }}
-
+        
         function splitRiskUnit(riskId, latlng) {{
-            alert('✅ 拆分位置已标记\\n\\n坐标: ' + latlng.lat.toFixed(6) + ', ' + latlng.lng.toFixed(6) + '\\n\\n⚠️ 实际几何拆分需要在后端完成');
+            // 记录拆分操作
+            editHistory.splits.push({{
+                id: riskId,
+                lat: latlng.lat,
+                lng: latlng.lng,
+                timestamp: new Date().toISOString()
+            }});
+            
+            alert('✅ 拆分位置已记录\\n\\n坐标: ' + latlng.lat.toFixed(6) + ', ' + latlng.lng.toFixed(6) + '\\n\\n💡 导出编辑日志后可在Streamlit中应用');
             editSubMode = 'view';
             document.getElementById('editCurrentMode').textContent = '查看';
             clearEditSelection();
+            updateEditCount();
         }}
-
+        
         function mergeRiskUnits() {{
             if (editSelectedRisks.length < 2) {{
                 alert('❌ 请至少选择2个风险单元！');
@@ -517,31 +534,55 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }}
             var newName = prompt('请输入合并后的风险单元名称:', '合并风险单元');
             if (newName) {{
-                alert('✅ 已合并 ' + editSelectedRisks.length + ' 个风险单元\\n新名称: ' + newName + '\\n\\n⚠️ 实际几何合并需要在后端完成');
+                // 记录合并操作
+                editHistory.merges.push({{
+                    ids: editSelectedRisks.slice(), // 复制数组
+                    new_name: newName,
+                    timestamp: new Date().toISOString()
+                }});
+                
+                alert('✅ 合并操作已记录\\n合并单元数: ' + editSelectedRisks.length + '\\n新名称: ' + newName + '\\n\\n💡 导出编辑日志后可在Streamlit中应用');
                 clearEditSelection();
+                updateEditCount();
             }}
         }}
-
+        
         function saveRename() {{
             if (!editingRisk) return;
             var newName = document.getElementById('editName').value;
+            var newConf = document.getElementById('editConf').value;
             if (!newName) {{
                 alert('❌ 请输入名称！');
                 return;
             }}
-
+            
+            var oldName = editingRisk.props.risk_unit_name || '';
+            var oldConf = editingRisk.props.confidence_level || '高';
+            
+            // 记录到编辑历史
+            editHistory.renames.push({{
+                id: editingRisk.id,
+                old_name: oldName,
+                new_name: newName,
+                old_confidence: oldConf,
+                new_confidence: newConf,
+                timestamp: new Date().toISOString()
+            }});
+            
+            // 应用修改
             editingRisk.props.risk_unit_name = newName;
-            editingRisk.props.confidence_level = document.getElementById('editConf').value;
-
-            alert('✅ 已保存修改\\n新名称: ' + newName);
+            editingRisk.props.confidence_level = newConf;
+            
+            alert('✅ 已保存修改\\n新名称: ' + newName + '\\n\\n💡 记得导出编辑日志！');
             closeEditPanel();
+            updateEditCount();
         }}
-
+        
         function closeEditPanel() {{
             document.getElementById('editPanel').style.display = 'none';
             editingRisk = null;
         }}
-
+        
         function clearEditSelection() {{
             editSelectedRisks.forEach(function(riskId) {{
                 var layer = editRiskLayers[riskId];
@@ -556,7 +597,42 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             editSelectedRisks = [];
             document.getElementById('editSelectedCount').textContent = '0';
         }}
-
+        
+        // 更新编辑计数
+        function updateEditCount() {{
+            var total = editHistory.renames.length + editHistory.splits.length + editHistory.merges.length;
+            var msg = '已选: ' + editSelectedRisks.length + ' 个 | 编辑: ' + total + ' 次';
+            document.getElementById('editSelectedCount').textContent = msg;
+        }}
+        
+        // 导出编辑日志
+        function exportEditLog() {{
+            var total = editHistory.renames.length + editHistory.splits.length + editHistory.merges.length;
+            if (total === 0) {{
+                alert('❌ 没有任何编辑记录！');
+                return;
+            }}
+            
+            var log = {{
+                version: '1.0',
+                created_at: new Date().toISOString(),
+                total_edits: total,
+                renames: editHistory.renames,
+                splits: editHistory.splits,
+                merges: editHistory.merges
+            }};
+            
+            var json = JSON.stringify(log, null, 2);
+            var blob = new Blob([json], {{type: 'application/json'}});
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement('a');
+            link.href = url;
+            link.download = 'risk_units_edit_log_' + Date.now() + '.json';
+            link.click();
+            
+            alert('✅ 编辑日志已导出\\n\\n共 ' + total + ' 项编辑：\\n- 改名: ' + editHistory.renames.length + '\\n- 拆分: ' + editHistory.splits.length + '\\n- 合并: ' + editHistory.merges.length + '\\n\\n💡 请上传到Streamlit应用编辑');
+        }}
+        
         // ============ 加载图层 ============
         if (layersData.roads) {{
             var roadsData = convertGeoJSON(JSON.parse(layersData.roads));
@@ -571,7 +647,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }});
             layers.roads.addTo(map);
         }}
-
+        
         if (layersData.pipes) {{
             var pipesData = convertGeoJSON(JSON.parse(layersData.pipes));
             stats.pipes = pipesData.features.length;
@@ -579,7 +655,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 style: {{ color: '#3498db', weight: 3, opacity: 0.8 }}
             }});
         }}
-
+        
         if (layersData.matched) {{
             var matchedData = convertGeoJSON(JSON.parse(layersData.matched));
             var highConf = {{ type: 'FeatureCollection', features: [] }};
@@ -600,7 +676,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 style: {{ color: '#f39c12', weight: 3, opacity: 0.9 }}
             }});
         }}
-
+        
         if (layersData.risk_units) {{
             var riskData = convertGeoJSON(JSON.parse(layersData.risk_units));
             stats.risk_units = riskData.features.length;
@@ -639,7 +715,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }});
             layers.risk.addTo(map);
         }}
-
+        
         if (layersData.nodes) {{
             var nodesData = convertGeoJSON(JSON.parse(layersData.nodes));
             stats.nodes = nodesData.features.length;
@@ -656,7 +732,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 }}
             }});
         }}
-
+        
         // 统计信息
         var statsHtml = '';
         if (stats.roads) statsHtml += '<div>🛣️ 道路段：' + stats.roads + ' 条</div>';
@@ -669,7 +745,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         }}
         if (stats.nodes) statsHtml += '<div>📍 节点：' + stats.nodes + ' 个</div>';
         document.getElementById('stats').innerHTML = statsHtml;
-
+        
         // 图层控制
         document.getElementById('layer-roads').onchange = function() {{
             if (this.checked && layers.roads) map.addLayer(layers.roads);
@@ -695,14 +771,14 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             if (this.checked && layers.nodes) map.addLayer(layers.nodes);
             else if (layers.nodes) map.removeLayer(layers.nodes);
         }};
-
+        
         // 点击地图空白处关闭详情面板
         map.on('click', function(e) {{
             if (!e.originalEvent.target.closest('.leaflet-interactive')) {{
                 if (!editMode) closeDetailPanel();
             }}
         }});
-
+        
         // 自动定位
         var allLayers = [];
         if (layers.roads) allLayers.push(layers.roads);
@@ -820,26 +896,26 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
         L.tileLayer('https://webrd0{{s}}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={{x}}&y={{y}}&z={{z}}', {{
             subdomains: ['1', '2', '3', '4']
         }}).addTo(map);
-
+        
         var pipesData = {pipes_json};
         var riskData = {risk_json};
         var roadsData = {roads_json};
-
+        
         var selectedPipes = [];
         var currentMode = 'view';
         var pipeLayers = {{}};
-
+        
         function setStatus(msg) {{ document.getElementById('status').textContent = msg; }}
         function updateMode(mode) {{ 
             currentMode = mode; 
             document.getElementById('currentMode').textContent = mode; 
         }}
-
+        
         // 加载道路
         if (roadsData && roadsData.features) {{
             L.geoJSON(roadsData, {{ style: {{ color: '#888', weight: 1, opacity: 0.4 }} }}).addTo(map);
         }}
-
+        
         // 加载风险单元
         if (riskData && riskData.features) {{
             L.geoJSON(riskData, {{
@@ -848,7 +924,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 }}
             }}).addTo(map);
         }}
-
+        
         // 加载管线（可点击）
         if (pipesData && pipesData.features) {{
             pipesData.features.forEach(function(feature, idx) {{
@@ -860,7 +936,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 pipeLayers[pipeId] = {{ feature: feature, layer: layer, selected: false }};
             }});
         }}
-
+        
         function onPipeClick(pipeId, feature, layer, e) {{
             if (currentMode === 'split') {{
                 if (confirm('确定在此位置拆分管线？')) {{
@@ -872,7 +948,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 togglePipeSelection(pipeId, layer);
             }}
         }}
-
+        
         function togglePipeSelection(pipeId, layer) {{
             var pipe = pipeLayers[pipeId];
             if (pipe.selected) {{
@@ -886,13 +962,13 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             }}
             document.getElementById('selectedCount').textContent = selectedPipes.length;
         }}
-
+        
         function enableSplitMode() {{
             if (selectedPipes.length !== 1) {{ alert('请先选择一条管线！'); return; }}
             updateMode('拆分');
             setStatus('请在管线上点击位置进行拆分');
         }}
-
+        
         function mergeSelected() {{
             if (selectedPipes.length < 2) {{ alert('请至少选择2条管线！'); return; }}
             var name = prompt('请输入新风险单元名称:', '新风险单元');
@@ -901,7 +977,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
                 clearSelection();
             }}
         }}
-
+        
         function clearSelection() {{
             selectedPipes.forEach(function(pipeId) {{
                 var pipe = pipeLayers[pipeId];
@@ -912,7 +988,7 @@ def generate_visualization_with_editing(output_path, roads_gdf=None, pipes_gdf=N
             document.getElementById('selectedCount').textContent = '0';
             updateMode('查看');
         }}
-
+        
         function saveEdit() {{ alert('编辑功能需要后端支持'); }}
         function closeEditPanel() {{ document.getElementById('editPanel').style.display = 'none'; }}
         function exportData() {{
@@ -1349,7 +1425,6 @@ if st.session_state.processing:
 
             # 清除进度条和状态文本
             import time
-
             time.sleep(0.5)  # 让用户看到完成提示
             progress_bar.empty()
             status_text.empty()
@@ -1447,36 +1522,36 @@ if st.session_state.results is not None:
         with st.expander("✏️ 如何使用编辑模式？", expanded=False):
             st.markdown("""
             ### 🎯 编辑模式已集成到地图中
-
+            
             在地图右上角找到 **"编辑模式"** 区域：
-
+            
             #### 1️⃣ 开启编辑模式
             - 点击 **"开启编辑模式"** 按钮
             - 会弹出提示并显示编辑工具
-
+            
             #### 2️⃣ 改名风险单元
             - 点击 **"改名风险单元"** 按钮
             - 点击任意风险单元
             - 在右下角弹出的面板中输入新名称
             - 点击 **"保存"**
-
+            
             #### 3️⃣ 拆分风险单元
             - 先点击选择一个风险单元（变黄色）
             - 点击 **"拆分风险单元"** 按钮
             - 在同一个风险单元上点击要拆分的位置
             - 确认拆分
-
+            
             #### 4️⃣ 合并风险单元
             - 点击选择多个风险单元（都会变黄色）
             - 点击 **"合并风险单元"** 按钮
             - 输入新的风险单元名称
             - 确认合并
-
+            
             #### 5️⃣ 清除选择
             - 点击 **"清除选择"** 取消所有选中的风险单元
-
+            
             ---
-
+            
             **💡 提示：**
             - 编辑模式开启后，保留所有原始功能
             - 可以随时切换图层显示
@@ -1501,9 +1576,215 @@ if st.session_state.results is not None:
     st.dataframe(display_df)
 
     # ========================================
+    # 应用编辑日志
+    # ========================================
+    st.markdown("---")
+    st.subheader("🔧 应用编辑日志（高级功能）")
+
+    with st.expander("📤 上传并应用编辑日志", expanded=False):
+        st.markdown("""
+        ### 📝 使用说明
+        
+        1. 在地图编辑模式中完成编辑
+        2. 点击 **"💾 导出编辑日志"** 下载JSON文件
+        3. 在此上传该JSON文件
+        4. 系统将应用所有编辑操作
+        5. 下载修改后的Shapefile
+        """)
+
+        uploaded_log = st.file_uploader(
+            "上传编辑日志 (JSON)",
+            type=['json'],
+            key='edit_log_uploader'
+        )
+
+        if uploaded_log is not None:
+            try:
+                import json
+                from shapely.geometry import Point, LineString
+                from shapely.ops import split, linemerge
+
+                # 读取编辑日志
+                log_data = json.load(uploaded_log)
+                st.success(f"✅ 编辑日志已加载：{log_data.get('total_edits', 0)} 项编辑")
+
+                # 显示编辑统计
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("改名操作", len(log_data.get('renames', [])))
+                with col2:
+                    st.metric("拆分操作", len(log_data.get('splits', [])))
+                with col3:
+                    st.metric("合并操作", len(log_data.get('merges', [])))
+
+                if st.button("🚀 应用所有编辑", key='apply_edits'):
+                    with st.spinner("正在应用编辑..."):
+                        # 复制原始数据
+                        edited_gdf = risk_units_gdf.copy()
+
+                        # 应用改名操作
+                        for rename in log_data.get('renames', []):
+                            mask = edited_gdf['risk_unit_id'] == rename['id']
+                            if mask.any():
+                                edited_gdf.loc[mask, 'risk_unit_name'] = rename['new_name']
+                                edited_gdf.loc[mask, 'confidence_level'] = rename['new_confidence']
+                                st.info(f"✏️ 已改名: {rename['id']} → {rename['new_name']}")
+
+                        # 应用拆分操作
+                        for split_op in log_data.get('splits', []):
+                            risk_id = split_op['id']
+                            # 注意：前端传来的是WGS84坐标，需要转换
+                            split_point_wgs84 = Point(split_op['lng'], split_op['lat'])
+
+                            mask = edited_gdf['risk_unit_id'] == risk_id
+                            if mask.any():
+                                original_row = edited_gdf[mask].iloc[0]
+                                original_geom = original_row.geometry
+
+                                try:
+                                    # 将WGS84点转换到原始坐标系
+                                    split_point_gdf = gpd.GeoDataFrame(
+                                        [{'geometry': split_point_wgs84}],
+                                        crs="EPSG:4326"
+                                    )
+                                    split_point_proj = split_point_gdf.to_crs(edited_gdf.crs).geometry.iloc[0]
+
+                                    # 使用shapely split（如果几何是LineString）
+                                    if original_geom.geom_type == 'LineString':
+                                        # 将点投影到线上
+                                        dist = original_geom.project(split_point_proj)
+                                        total_length = original_geom.length
+
+                                        # 只要不是正好在端点就可以拆分
+                                        # 使用百分比判断，避免绝对距离限制
+                                        dist_percent = (dist / total_length) * 100 if total_length > 0 else 0
+
+                                        with st.expander(f"🔍 拆分调试: {risk_id}", expanded=False):
+                                            st.write(f"- 拆分距离: {dist:.2f}m")
+                                            st.write(f"- 总长度: {total_length:.2f}m")
+                                            st.write(f"- 百分比: {dist_percent:.1f}%")
+
+                                        if 0.5 < dist_percent < 99.5:  # 允许0.5%-99.5%之间拆分
+                                            # 创建两个新行
+                                            row1 = original_row.copy()
+                                            row2 = original_row.copy()
+
+                                            # 使用substring分割
+                                            from shapely.ops import substring
+                                            geom1 = substring(original_geom, 0, dist)
+                                            geom2 = substring(original_geom, dist, total_length)
+
+                                            # 第一段
+                                            row1['geometry'] = geom1
+                                            row1['risk_unit_id'] = risk_id + '_A'
+                                            original_name = original_row['risk_unit_name'] or risk_id
+                                            # 保持原始命名格式，只加后缀
+                                            row1['risk_unit_name'] = original_name.replace('_风险单元', '') + '前段_风险单元'
+                                            row1['total_pipe_length_m'] = geom1.length
+                                            row1['segment_length_m'] = geom1.length
+
+                                            # 第二段
+                                            row2['geometry'] = geom2
+                                            row2['risk_unit_id'] = risk_id + '_B'
+                                            row2['risk_unit_name'] = original_name.replace('_风险单元', '') + '后段_风险单元'
+                                            row2['total_pipe_length_m'] = geom2.length
+                                            row2['segment_length_m'] = geom2.length
+
+                                            # 删除原行，添加新行
+                                            edited_gdf = edited_gdf[~mask]
+                                            edited_gdf = pd.concat([
+                                                edited_gdf,
+                                                gpd.GeoDataFrame([row1], crs=edited_gdf.crs),
+                                                gpd.GeoDataFrame([row2], crs=edited_gdf.crs)
+                                            ], ignore_index=True)
+
+                                            st.success(f"🔪 已拆分: {{risk_id}}\\n  → {{row1['risk_unit_id']}}: {{geom1.length:.1f}}m\\n  → {{row2['risk_unit_id']}}: {{geom2.length:.1f}}m")
+                                        else:
+                                            st.warning(f"⚠️ 拆分点位置: {{dist:.2f}}m / {{total_length:.2f}}m，太靠近端点（<1cm或>99%），跳过: {{risk_id}}")
+                                    else:
+                                        st.warning(f"⚠️ 不支持的几何类型 ({{original_geom.geom_type}})，跳过拆分: {{risk_id}}")
+                                except Exception as e:
+                                    st.error(f"❌ 拆分失败: {{risk_id}} - {{str(e)}}")
+                                    import traceback
+                                    st.text(traceback.format_exc())
+
+                        # 应用合并操作
+                        for merge_op in log_data.get('merges', []):
+                            merge_ids = merge_op['ids']
+                            new_name = merge_op['new_name']
+
+                            mask = edited_gdf['risk_unit_id'].isin(merge_ids)
+                            found_count = mask.sum()
+
+                            if found_count > 0:
+                                st.info(f"🔍 找到 {found_count}/{len(merge_ids)} 个待合并单元")
+
+                                # 获取要合并的行
+                                to_merge = edited_gdf[mask].copy()
+
+                                # 显示合并前的信息
+                                st.write(f"**合并前的单元ID:** {list(to_merge['risk_unit_id'])}")
+
+                                # 合并几何
+                                merged_geom = to_merge.geometry.unary_union
+
+                                # 创建新行
+                                merged_row = to_merge.iloc[0].copy()
+                                merged_row['geometry'] = merged_geom
+                                merged_row['risk_unit_id'] = 'MERGED_' + str(abs(hash(tuple(sorted(merge_ids)))))[:8]
+                                merged_row['risk_unit_name'] = f"{new_name}_风险单元"
+                                merged_row['total_pipe_count'] = int(to_merge['total_pipe_count'].sum())
+                                merged_row['total_pipe_length_m'] = float(to_merge['total_pipe_length_m'].sum())
+
+                                # 删除原行，添加合并后的行
+                                edited_gdf = edited_gdf[~mask].copy()
+                                new_gdf = gpd.GeoDataFrame([merged_row], crs=edited_gdf.crs)
+                                edited_gdf = pd.concat([edited_gdf, new_gdf], ignore_index=True)
+
+                                st.success(f"🔗 已合并: {found_count} 个单元 → {new_name} (ID: {merged_row['risk_unit_id']})")
+                                st.write(f"**合并后几何类型:** {merged_geom.geom_type}")
+                                st.write(f"**合并后总长度:** {merged_geom.length:.1f} 米")
+                            else:
+                                st.warning(f"⚠️ 未找到待合并的单元: {merge_ids}")
+
+                        # 保存到session_state
+                        st.session_state.edited_risk_units = edited_gdf
+
+                        st.success("✅ 所有编辑已应用！请在下方下载结果。")
+
+            except Exception as e:
+                st.error(f"❌ 应用编辑失败：{str(e)}")
+                st.exception(e)
+
+    # 如果有编辑后的数据，使用编辑后的数据
+    if 'edited_risk_units' in st.session_state and st.session_state.edited_risk_units is not None:
+        risk_units_gdf = st.session_state.edited_risk_units
+        st.success(f"✅ 当前使用**编辑后**的数据（共 {len(risk_units_gdf)} 个风险单元）")
+
+        # 显示编辑统计
+        col_a, col_b, col_c = st.columns(3)
+        with col_a:
+            st.metric("风险单元总数", len(risk_units_gdf))
+        with col_b:
+            merged_count = len([x for x in risk_units_gdf['risk_unit_id'] if str(x).startswith('MERGED_')])
+            st.metric("合并后的单元", merged_count)
+        with col_c:
+            split_count = len([x for x in risk_units_gdf['risk_unit_id'] if '_A' in str(x) or '_B' in str(x)])
+            st.metric("拆分后的单元", split_count)
+    else:
+        st.info("📊 当前使用**原始**数据（未应用编辑）")
+
+    # ========================================
     # 下载结果
     # ========================================
     st.markdown("---")
+    # 【关键】确保使用编辑后的数据
+    if 'edited_risk_units' in st.session_state and st.session_state.edited_risk_units is not None:
+        risk_units_gdf = st.session_state.edited_risk_units.copy()
+        st.success("✅ 正在下载**编辑后**的数据")
+    else:
+        st.info("📊 正在下载**原始**数据")
+
     st.subheader("💾 下载结果")
 
     col1, col2, col3, col4 = st.columns(4)
@@ -1572,6 +1853,7 @@ if st.session_state.results is not None:
             )
         else:
             st.info("✅ 无需人工确认")
+
 
 # ============================================================================
 # 底部说明

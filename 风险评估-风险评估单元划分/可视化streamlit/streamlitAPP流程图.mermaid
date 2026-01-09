@@ -1,0 +1,106 @@
+flowchart TD
+    Start([用户打开Streamlit]) --> UI[显示Web界面]
+    
+    UI --> Upload{用户上传文件?}
+    
+    Upload -->|否| Wait[等待用户操作]
+    Wait --> Upload
+    
+    Upload -->|是| CheckFiles["检查文件<br/>st.file_uploader()"]
+    
+    CheckFiles --> ValidatePipes{管线文件<br/>是否有效?}
+    ValidatePipes -->|否| ErrorPipes[显示错误提示]
+    ErrorPipes --> Upload
+    
+    ValidatePipes -->|是| ValidateRoads{道路文件<br/>是否有效?}
+    ValidateRoads -->|否| ErrorRoads[显示错误提示]
+    ErrorRoads --> Upload
+    
+    ValidateRoads -->|是| SaveFiles["保存临时文件<br/>tempfile.NamedTemporaryFile()"]
+    
+    SaveFiles --> ProcessButton{点击<br/>处理按钮?}
+    ProcessButton -->|否| Wait2[等待]
+    Wait2 --> ProcessButton
+    
+    ProcessButton -->|是| LoadScript["加载主脚本<br/>importlib.import_module()"]
+    
+    LoadScript --> CallRead["调用读取函数<br/>read_shapefile_safe()"]
+    
+    CallRead --> CallPreprocess["调用预处理<br/>preprocess_pipes()<br/>preprocess_roads()"]
+    
+    CallPreprocess --> CallMatch["调用匹配<br/>match_pipes_to_roads_optimized()"]
+    
+    CallMatch --> CallRiskUnits["生成风险单元<br/>generate_risk_units_by_pipe_road()"]
+    
+    CallRiskUnits --> SaveSession["保存到Session State<br/>st.session_state.results"]
+    
+    SaveSession --> ShowStats["显示统计信息<br/>st.metric()"]
+    
+    ShowStats --> Visualize["生成可视化<br/>generate_visualization_with_editing()"]
+    
+    Visualize --> DisplayMap["显示地图<br/>components.html()"]
+    
+    DisplayMap --> ShowTable["显示数据表<br/>st.dataframe()"]
+    
+    ShowTable --> EditMode{用户开启<br/>编辑模式?}
+    
+    EditMode -->|否| DownloadOriginal["下载原始数据<br/>st.download_button()"]
+    
+    EditMode -->|是| EditActions["前端JavaScript<br/>编辑操作"]
+    
+    EditActions --> EditRename["改名: saveRename()<br/>editHistory.renames.push()"]
+    EditActions --> EditSplit["拆分: splitRiskUnit()<br/>editHistory.splits.push()"]
+    EditActions --> EditMerge["合并: mergeRiskUnits()<br/>editHistory.merges.push()"]
+    
+    EditRename --> ExportLog["导出编辑日志<br/>exportEditLog()"]
+    EditSplit --> ExportLog
+    EditMerge --> ExportLog
+    
+    ExportLog --> DownloadJSON[下载JSON日志]
+    
+    DownloadJSON --> UploadLog{用户上传<br/>编辑日志?}
+    
+    UploadLog -->|否| DownloadOriginal
+    
+    UploadLog -->|是| LoadLog["读取JSON<br/>json.load()"]
+    
+    LoadLog --> ApplyEdits{点击应用<br/>编辑按钮?}
+    
+    ApplyEdits -->|否| Wait3[等待]
+    Wait3 --> ApplyEdits
+    
+    ApplyEdits -->|是| ApplyRenames["应用改名<br/>edited_gdf.loc[mask]"]
+    
+    ApplyRenames --> ApplySplits["应用拆分<br/>substring(geom, 0, dist)<br/>substring(geom, dist, length)"]
+    
+    ApplySplits --> ApplyMerges["应用合并<br/>geometry.unary_union()"]
+    
+    ApplyMerges --> SaveEdited["保存编辑后数据<br/>st.session_state.edited_risk_units"]
+    
+    SaveEdited --> Rerun["刷新页面<br/>st.rerun()"]
+    
+    Rerun --> CheckEdited{是否有<br/>编辑后数据?}
+    
+    CheckEdited -->|是| UseEdited["使用编辑后数据<br/>risk_units_gdf = edited_risk_units"]
+    CheckEdited -->|否| UseOriginal[使用原始数据]
+    
+    UseEdited --> DownloadEdited["下载编辑后数据"]
+    UseOriginal --> DownloadOriginal
+    
+    DownloadEdited --> ExportGeoJSON["导出GeoJSON<br/>to_json()"]
+    DownloadOriginal --> ExportGeoJSON
+    
+    ExportGeoJSON --> ExportShapefile["导出Shapefile<br/>to_file(driver='ESRI Shapefile')"]
+    
+    ExportShapefile --> ExportCSV["导出CSV<br/>to_csv()"]
+    
+    ExportCSV --> End([结束会话])
+    
+    style Start fill:#e1f5e1
+    style End fill:#ffe1e1
+    style EditMode fill:#fff3cd
+    style ApplyEdits fill:#fff3cd
+    style CheckEdited fill:#d1ecf1
+    style Visualize fill:#cfe2ff
+    style CallMatch fill:#f8d7da
+    style CallRiskUnits fill:#f8d7da

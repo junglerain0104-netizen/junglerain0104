@@ -1,0 +1,59 @@
+flowchart TD
+    Start([开始: 管线风险评估]) --> Input[/输入数据/]
+    
+    Input --> InputPipes[管线数据 pipes.shp]
+    Input --> InputRoads[道路数据 roads.shp]
+    
+    InputPipes --> ReadPipes["读取管线数据<br/>read_shapefile_safe()"]
+    InputRoads --> ReadRoads["读取道路数据<br/>read_shapefile_safe()"]
+    
+    ReadPipes --> PreprocessPipes["预处理管线<br/>preprocess_pipes()"]
+    ReadRoads --> PreprocessRoads["预处理道路<br/>preprocess_roads()"]
+    
+    PreprocessPipes --> ProcessPipe1["1. 坐标系转换<br/>to_crs(EPSG:32648)"]
+    ProcessPipe1 --> ProcessPipe2["2. 几何验证<br/>is_valid / make_valid()"]
+    ProcessPipe2 --> ProcessPipe3["3. 简化线段<br/>simplify()"]
+    ProcessPipe3 --> ProcessPipe4["4. 提取节点<br/>extract_nodes()"]
+    
+    PreprocessRoads --> ProcessRoad1["1. 坐标系转换"]
+    ProcessRoad1 --> ProcessRoad2["2. 道路分段<br/>segmentize_roads()"]
+    ProcessRoad2 --> ProcessRoad3["3. 提取交叉口POI<br/>get_poi_near_point()"]
+    
+    ProcessPipe4 --> Matching["管线-道路匹配<br/>match_pipes_to_roads_optimized()"]
+    ProcessRoad3 --> Matching
+    
+    Matching --> Match1["1. 空间索引构建<br/>STRtree()"]
+    Match1 --> Match2["2. 距离计算<br/>distance()"]
+    Match2 --> Match3["3. 夹角计算<br/>angle_between_lines()"]
+    Match3 --> Match4["4. 置信度评估<br/>confidence_level"]
+    
+    Match4 --> RiskUnits["生成风险单元<br/>generate_risk_units_by_pipe_road()"]
+    
+    RiskUnits --> Risk1["1. 按道路分组<br/>groupby(road_segment_id)"]
+    Risk1 --> Risk2["2. 合并管线几何<br/>unary_union()"]
+    Risk2 --> Risk3["3. 计算统计信息<br/>total_pipe_count, length"]
+    Risk3 --> Risk4["4. 生成单元ID<br/>RISK_UNIT_XXXXXX"]
+    
+    Risk4 --> Visualization["生成可视化<br/>generate_visualization_html()"]
+    
+    Visualization --> Viz1["1. 转换为GeoJSON<br/>to_json()"]
+    Viz1 --> Viz2["2. 坐标转换<br/>wgs84ToGcj02()"]
+    Viz2 --> Viz3["3. 生成Leaflet地图<br/>HTML + JavaScript"]
+    
+    Viz3 --> Output[/输出结果/]
+    
+    Output --> OutHTML[可视化HTML文件]
+    Output --> OutGeoJSON[风险单元GeoJSON]
+    Output --> OutShapefile[风险单元Shapefile]
+    
+    OutHTML --> End([结束])
+    OutGeoJSON --> End
+    OutShapefile --> End
+    
+    style Start fill:#e1f5e1
+    style End fill:#ffe1e1
+    style Matching fill:#fff3cd
+    style RiskUnits fill:#fff3cd
+    style Visualization fill:#d1ecf1
+    style PreprocessPipes fill:#f8d7da
+    style PreprocessRoads fill:#f8d7da
