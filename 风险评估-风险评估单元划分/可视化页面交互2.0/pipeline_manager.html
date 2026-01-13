@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>🛠️ 管线管理工具 - 产品经理专用</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: "Microsoft YaHei", sans-serif;
+            background: #f0f2f5;
+        }
+        
+        /* 顶部工具栏 */
+        .toolbar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 60px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            z-index: 2000;
+            display: flex;
+            align-items: center;
+            padding: 0 20px;
+            gap: 15px;
+        }
+        
+        .toolbar h1 {
+            color: white;
+            font-size: 20px;
+            margin-right: 30px;
+        }
+        
+        .tool-btn {
+            padding: 8px 16px;
+            background: rgba(255,255,255,0.2);
+            color: white;
+            border: 2px solid rgba(255,255,255,0.3);
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.3s;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        
+        .tool-btn:hover {
+            background: rgba(255,255,255,0.3);
+            transform: translateY(-2px);
+        }
+        
+        .tool-btn.active {
+            background: white;
+            color: #667eea;
+            border-color: white;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.2);
+        }
+        
+        .tool-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        
+        /* 地图容器 */
+        #map-container {
+            position: fixed;
+            top: 60px;
+            left: 0;
+            right: 400px;
+            bottom: 0;
+        }
+        
+        #map { width: 100%; height: 100%; }
+        
+        /* 右侧面板 */
+        .side-panel {
+            position: fixed;
+            top: 60px;
+            right: 0;
+            width: 400px;
+            bottom: 0;
+            background: white;
+            box-shadow: -2px 0 10px rgba(0,0,0,0.1);
+            overflow-y: auto;
+            padding: 20px;
+        }
+        
+        .panel-section {
+            margin-bottom: 25px;
+            padding: 15px;
+            background: #f8f9fa;
+            border-radius: 8px;
+            border-left: 4px solid #667eea;
+        }
+        
+        .panel-section h3 {
+            margin-bottom: 15px;
+            color: #2c3e50;
+            font-size: 16px;
+        }
+        
+        /* 表单样式 */
+        .form-group {
+            margin-bottom: 15px;
+        }
+        
+        .form-group label {
+            display: block;
+            margin-bottom: 5px;
+            color: #555;
+            font-size: 13px;
+            font-weight: 500;
+        }
+        
+        .form-group input,
+        .form-group textarea,
+        .form-group select {
+            width: 100%;
+            padding: 8px 12px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            font-size: 13px;
+            transition: border 0.2s;
+        }
+        
+        .form-group input:focus,
+        .form-group textarea:focus,
+        .form-group select:focus {
+            outline: none;
+            border-color: #667eea;
+            box-shadow: 0 0 0 3px rgba(102,126,234,0.1);
+        }
+        
+        .form-group textarea {
+            resize: vertical;
+            min-height: 80px;
+        }
+        
+        /* 按钮组 */
+        .btn-group {
+            display: flex;
+            gap: 10px;
+            margin-top: 15px;
+        }
+        
+        .btn {
+            flex: 1;
+            padding: 10px;
+            border: none;
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .btn-primary {
+            background: #667eea;
+            color: white;
+        }
+        
+        .btn-primary:hover {
+            background: #5568d3;
+            transform: translateY(-1px);
+            box-shadow: 0 4px 8px rgba(102,126,234,0.3);
+        }
+        
+        .btn-secondary {
+            background: #e0e0e0;
+            color: #666;
+        }
+        
+        .btn-secondary:hover {
+            background: #d0d0d0;
+        }
+        
+        .btn-danger {
+            background: #e74c3c;
+            color: white;
+        }
+        
+        .btn-danger:hover {
+            background: #c0392b;
+        }
+        
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        
+        /* 选中列表 */
+        .selected-list {
+            max-height: 200px;
+            overflow-y: auto;
+            margin-top: 10px;
+        }
+        
+        .selected-item {
+            padding: 8px 12px;
+            background: white;
+            border-radius: 4px;
+            margin-bottom: 6px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+        }
+        
+        .selected-item .remove-btn {
+            color: #e74c3c;
+            cursor: pointer;
+            font-size: 16px;
+            font-weight: bold;
+        }
+        
+        /* 提示信息 */
+        .hint-box {
+            padding: 12px;
+            background: #fff3cd;
+            border-left: 4px solid #ffc107;
+            border-radius: 4px;
+            font-size: 12px;
+            color: #856404;
+            line-height: 1.5;
+            margin-bottom: 15px;
+        }
+        
+        .info-box {
+            padding: 12px;
+            background: #d1ecf1;
+            border-left: 4px solid #17a2b8;
+            border-radius: 4px;
+            font-size: 12px;
+            color: #0c5460;
+            line-height: 1.5;
+        }
+        
+        /* 统计信息 */
+        .stats {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+        
+        .stat-card {
+            padding: 15px;
+            background: white;
+            border-radius: 6px;
+            text-align: center;
+        }
+        
+        .stat-card .label {
+            font-size: 12px;
+            color: #999;
+            margin-bottom: 5px;
+        }
+        
+        .stat-card .value {
+            font-size: 24px;
+            font-weight: bold;
+            color: #667eea;
+        }
+        
+        /* 操作历史 */
+        .history-list {
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        
+        .history-item {
+            padding: 10px;
+            background: white;
+            border-radius: 4px;
+            margin-bottom: 8px;
+            font-size: 12px;
+            border-left: 3px solid #667eea;
+        }
+        
+        .history-item .time {
+            color: #999;
+            font-size: 11px;
+        }
+        
+        .history-item .action {
+            color: #333;
+            font-weight: 500;
+            margin: 3px 0;
+        }
+        
+        /* Loading */
+        .loading-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(255,255,255,0.95);
+            display: none;
+            justify-content: center;
+            align-items: center;
+            z-index: 9999;
+        }
+        
+        .loading-overlay.active {
+            display: flex;
+        }
+        
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #667eea;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+        
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        
+        /* 拆分点标记 */
+        .split-marker {
+            width: 16px;
+            height: 16px;
+            background: #ff6b6b;
+            border: 3px solid white;
+            border-radius: 50%;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+            cursor: pointer;
+        }
+        
+        /* 自定义弹窗 */
+        .custom-popup {
+            min-width: 200px;
+        }
+        
+        .custom-popup .popup-title {
+            font-weight: bold;
+            margin-bottom: 8px;
+            color: #667eea;
+        }
+        
+        .custom-popup .popup-content {
+            font-size: 12px;
+            line-height: 1.6;
+        }
+    </style>
+</head>
+<body>
+    <!-- 顶部工具栏 -->
+    <div class="toolbar">
+        <h1>🛠️ 管线管理工具</h1>
+        
+        <button class="tool-btn active" id="btn-select" onclick="setMode('select')">
+            <span>👆</span> 选择模式
+        </button>
+        
+        <button class="tool-btn" id="btn-split" onclick="setMode('split')">
+            <span>✂️</span> 拆分模式
+        </button>
+        
+        <button class="tool-btn" id="btn-merge" onclick="setMode('merge')">
+            <span>🔗</span> 合并模式
+        </button>
+        
+        <button class="tool-btn" id="btn-edit" onclick="setMode('edit')">
+            <span>✏️</span> 编辑模式
+        </button>
+        
+        <div style="flex: 1"></div>
+        
+        <button class="tool-btn" onclick="undoLastOperation()">
+            <span>↩️</span> 撤销
+        </button>
+        
+        <button class="tool-btn" onclick="saveAllChanges()">
+            <span>💾</span> 保存修改
+        </button>
+        
+        <button class="tool-btn" onclick="exportResults()">
+            <span>📥</span> 导出
+        </button>
+    </div>
+    
+    <!-- 地图区域 -->
+    <div id="map-container">
+        <div id="map"></div>
+    </div>
+    
+    <!-- 右侧面板 -->
+    <div class="side-panel">
+        <!-- 统计信息 -->
+        <div class="panel-section">
+            <h3>📊 统计信息</h3>
+            <div class="stats">
+                <div class="stat-card">
+                    <div class="label">已选管线</div>
+                    <div class="value" id="stat-selected">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">总操作数</div>
+                    <div class="value" id="stat-operations">0</div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 模式提示 -->
+        <div class="panel-section" id="mode-hint-section">
+            <h3>💡 当前模式</h3>
+            <div class="hint-box" id="mode-hint">
+                <strong>选择模式</strong><br>
+                点击管线查看详情，Ctrl+点击多选
+            </div>
+        </div>
+        
+        <!-- 选中管线列表 -->
+        <div class="panel-section" id="selected-section" style="display: none;">
+            <h3>📋 已选管线 (<span id="selected-count">0</span>)</h3>
+            <div class="selected-list" id="selected-list"></div>
+            <div class="btn-group">
+                <button class="btn btn-secondary" onclick="clearSelection()">清空选择</button>
+                <button class="btn btn-primary" onclick="mergeSelected()" id="btn-merge-confirm">
+                    合并为风险单元
+                </button>
+            </div>
+        </div>
+        
+        <!-- 编辑表单 -->
+        <div class="panel-section" id="edit-section" style="display: none;">
+            <h3>✏️ 编辑管线信息</h3>
+            
+            <div class="form-group">
+                <label>管线ID</label>
+                <input type="text" id="edit-pipe-id" readonly>
+            </div>
+            
+            <div class="form-group">
+                <label>管线长度（米）</label>
+                <input type="text" id="edit-pipe-length" readonly>
+            </div>
+            
+            <div class="form-group">
+                <label>匹配道路</label>
+                <input type="text" id="edit-road-name" readonly>
+            </div>
+            
+            <div class="form-group">
+                <label>风险单元名称 <span style="color: red;">*</span></label>
+                <input type="text" id="edit-risk-unit-name" placeholder="请输入风险单元名称">
+            </div>
+            
+            <div class="form-group">
+                <label>备注</label>
+                <textarea id="edit-remarks" placeholder="可添加备注信息"></textarea>
+            </div>
+            
+            <div class="form-group">
+                <label>修改人</label>
+                <input type="text" id="edit-modifier" placeholder="您的姓名">
+            </div>
+            
+            <div class="btn-group">
+                <button class="btn btn-secondary" onclick="cancelEdit()">取消</button>
+                <button class="btn btn-primary" onclick="saveEdit()">保存修改</button>
+            </div>
+        </div>
+        
+        <!-- 拆分操作 -->
+        <div class="panel-section" id="split-section" style="display: none;">
+            <h3>✂️ 拆分管线</h3>
+            
+            <div class="info-box">
+                1. 点击要拆分的管线<br>
+                2. 在管线上点击拆分位置<br>
+                3. 确认拆分操作
+            </div>
+            
+            <div class="form-group" style="display: none;" id="split-confirm-group">
+                <label>拆分点坐标</label>
+                <input type="text" id="split-point-coords" readonly>
+                
+                <label style="margin-top: 10px;">拆分后管线名称</label>
+                <input type="text" id="split-name-1" placeholder="第一段管线名称">
+                <input type="text" id="split-name-2" placeholder="第二段管线名称" style="margin-top: 8px;">
+            </div>
+            
+            <div class="btn-group" id="split-buttons" style="display: none;">
+                <button class="btn btn-secondary" onclick="cancelSplit()">取消</button>
+                <button class="btn btn-primary" onclick="confirmSplit()">确认拆分</button>
+            </div>
+        </div>
+        
+        <!-- 操作历史 -->
+        <div class="panel-section">
+            <h3>📜 操作历史</h3>
+            <div class="history-list" id="history-list">
+                <div class="info-box">暂无操作记录</div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Loading -->
+    <div class="loading-overlay" id="loading-overlay">
+        <div style="text-align: center;">
+            <div class="spinner"></div>
+            <div style="margin-top: 15px; color: #667eea; font-weight: bold;">
+                处理中...
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // ==================== 全局变量 ====================
+        const API_BASE = 'http://localhost:5001/api';
+        
+        var map = null;
+        var currentMode = 'select';  // select, split, merge, edit
+        var selectedPipelines = [];  // 选中的管线
+        var currentPipeline = null;  // 当前操作的管线
+        var splitPoint = null;  // 拆分点
+        var operations = [];  // 操作历史
+        
+        var pipelineLayer = null;  // 管线图层
+        var splitMarkers = [];  // 拆分标记
+        
+        // 数据存储
+        var pipelinesData = null;  // 所有管线数据
+        var modificationsData = {};  // 修改数据
+        
+        // ==================== 地图初始化 ====================
+        function initMap() {
+            map = L.map('map').setView([25.5, 103.8], 14);
+            
+            // 天地图密钥（请替换为您自己的密钥）
+            // 申请地址：https://console.tianditu.gov.cn/
+            const tdtKey = '4c9f345930fbb9654d47342f8f84cf13';  // 示例密钥，请替换！
+            
+            // 天地图矢量底图（WGS84坐标系）
+            L.tileLayer(`http://t{s}.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=${tdtKey}`, {
+                subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+                attribution: '© 天地图 GS(2023)336号'
+            }).addTo(map);
+            
+            // 天地图矢量标注（中文地名）
+            L.tileLayer(`http://t{s}.tianditu.gov.cn/DataServer?T=cva_w&x={x}&y={y}&l={z}&tk=${tdtKey}`, {
+                subdomains: ['0', '1', '2', '3', '4', '5', '6', '7']
+            }).addTo(map);
+            
+            // 加载数据
+            loadPipelineData();
+        }
+        
+        // ==================== 数据加载 ====================
+        async function loadPipelineData() {
+            try {
+                showLoading(true);
+                
+                // 调用后端API获取管线数据
+                const response = await fetch(`${API_BASE}/get_pipelines`);
+                const result = await response.json();
+                
+                if (result.success) {
+                    pipelinesData = result.data;
+                    renderPipelines(pipelinesData);
+                    console.log('✓ 管线数据加载成功');
+                } else {
+                    alert('加载数据失败：' + result.error);
+                }
+            } catch (error) {
+                console.error('加载数据失败:', error);
+                alert('无法连接到服务器，请确保后端已启动');
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        // ==================== 渲染管线 ====================
+        function renderPipelines(data) {
+            if (pipelineLayer) {
+                map.removeLayer(pipelineLayer);
+            }
+            
+            pipelineLayer = L.geoJSON(data, {
+                style: function(feature) {
+                    // 根据是否选中设置样式
+                    const isSelected = selectedPipelines.some(p => p.id === feature.properties.pipe_id);
+                    return {
+                        color: isSelected ? '#00ff00' : '#3498db',
+                        weight: isSelected ? 5 : 3,
+                        opacity: 0.8
+                    };
+                },
+                onEachFeature: function(feature, layer) {
+                    // 绑定点击事件
+                    layer.on('click', function(e) {
+                        handlePipelineClick(feature, layer, e);
+                    });
+                    
+                    // 悬停效果
+                    layer.on('mouseover', function() {
+                        if (!selectedPipelines.some(p => p.id === feature.properties.pipe_id)) {
+                            layer.setStyle({ weight: 5, opacity: 1 });
+                        }
+                    });
+                    
+                    layer.on('mouseout', function() {
+                        if (!selectedPipelines.some(p => p.id === feature.properties.pipe_id)) {
+                            layer.setStyle({ weight: 3, opacity: 0.8 });
+                        }
+                    });
+                }
+            }).addTo(map);
+            
+            // 自动缩放到数据范围
+            if (pipelineLayer.getBounds().isValid()) {
+                map.fitBounds(pipelineLayer.getBounds());
+            }
+        }
+        
+        // ==================== 模式切换 ====================
+        function setMode(mode) {
+            currentMode = mode;
+            
+            // 更新按钮状态
+            document.querySelectorAll('.tool-btn').forEach(btn => {
+                btn.classList.remove('active');
+            });
+            document.getElementById(`btn-${mode}`).classList.add('active');
+            
+            // 更新提示信息
+            const hints = {
+                'select': '<strong>选择模式</strong><br>点击管线查看详情，Ctrl+点击多选',
+                'split': '<strong>拆分模式</strong><br>1. 点击管线<br>2. 点击拆分位置<br>3. 确认拆分',
+                'merge': '<strong>合并模式</strong><br>Ctrl+点击选择多条管线，然后点击"合并为风险单元"',
+                'edit': '<strong>编辑模式</strong><br>点击管线编辑信息（风险单元名称、备注等）'
+            };
+            document.getElementById('mode-hint').innerHTML = hints[mode];
+            
+            // 清空选择
+            if (mode !== 'merge') {
+                clearSelection();
+            }
+            
+            // 显示/隐藏相关面板
+            document.getElementById('selected-section').style.display = mode === 'merge' ? 'block' : 'none';
+            document.getElementById('split-section').style.display = mode === 'split' ? 'block' : 'none';
+            document.getElementById('edit-section').style.display = 'none';
+        }
+        
+        // ==================== 管线点击处理 ====================
+        function handlePipelineClick(feature, layer, e) {
+            const pipeId = feature.properties.pipe_id;
+            
+            if (currentMode === 'select') {
+                // 选择模式：显示详情
+                showPipelineDetails(feature);
+                
+            } else if (currentMode === 'split') {
+                // 拆分模式
+                if (!currentPipeline) {
+                    // 第一步：选择要拆分的管线
+                    currentPipeline = { feature, layer };
+                    layer.setStyle({ color: '#ff6b6b', weight: 5 });
+                    alert('请在管线上点击拆分位置');
+                } else if (currentPipeline.feature.properties.pipe_id === pipeId) {
+                    // 第二步：选择拆分点
+                    setSplitPoint(e.latlng, layer);
+                }
+                
+            } else if (currentMode === 'merge') {
+                // 合并模式：多选
+                togglePipelineSelection(feature, layer, e.originalEvent.ctrlKey);
+                
+            } else if (currentMode === 'edit') {
+                // 编辑模式
+                showEditForm(feature);
+            }
+        }
+        
+        // ==================== 拆分功能 ====================
+        function setSplitPoint(latlng, layer) {
+            splitPoint = latlng;
+            
+            // 添加标记
+            const marker = L.marker(latlng, {
+                icon: L.divIcon({
+                    className: 'split-marker',
+                    iconSize: [16, 16]
+                })
+            }).addTo(map);
+            splitMarkers.push(marker);
+            
+            // 显示确认界面
+            document.getElementById('split-point-coords').value = 
+                `${latlng.lat.toFixed(6)}, ${latlng.lng.toFixed(6)}`;
+            document.getElementById('split-confirm-group').style.display = 'block';
+            document.getElementById('split-buttons').style.display = 'flex';
+            
+            // 自动生成名称
+            const baseName = currentPipeline.feature.properties.pipe_id || '管线';
+            document.getElementById('split-name-1').value = `${baseName}_A`;
+            document.getElementById('split-name-2').value = `${baseName}_B`;
+        }
+        
+        async function confirmSplit() {
+            if (!currentPipeline || !splitPoint) {
+                alert('请先选择管线和拆分点');
+                return;
+            }
+            
+            const name1 = document.getElementById('split-name-1').value.trim();
+            const name2 = document.getElementById('split-name-2').value.trim();
+            
+            if (!name1 || !name2) {
+                alert('请输入拆分后的管线名称');
+                return;
+            }
+            
+            try {
+                showLoading(true);
+                
+                const response = await fetch(`${API_BASE}/split_pipeline`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pipe_id: currentPipeline.feature.properties.pipe_id,
+                        split_point: [splitPoint.lat, splitPoint.lng],
+                        name_1: name1,
+                        name_2: name2
+                    })
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    // 记录操作
+                    addOperation('split', `拆分管线: ${currentPipeline.feature.properties.pipe_id}`);
+                    
+                    // 重新加载数据
+                    await loadPipelineData();
+                    
+                    alert('✅ 拆分成功！');
+                    cancelSplit();
+                } else {
+                    alert('拆分失败：' + result.error);
+                }
+            } catch (error) {
+                alert('操作失败：' + error.message);
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        function cancelSplit() {
+            currentPipeline = null;
+            splitPoint = null;
+            
+            // 清除标记
+            splitMarkers.forEach(m => map.removeLayer(m));
+            splitMarkers = [];
+            
+            // 隐藏确认界面
+            document.getElementById('split-confirm-group').style.display = 'none';
+            document.getElementById('split-buttons').style.display = 'none';
+            
+            // 重新渲染
+            renderPipelines(pipelinesData);
+        }
+        
+        // ==================== 合并功能 ====================
+        function togglePipelineSelection(feature, layer, isCtrlKey) {
+            const pipeId = feature.properties.pipe_id;
+            const index = selectedPipelines.findIndex(p => p.id === pipeId);
+            
+            if (index >= 0) {
+                // 取消选择
+                selectedPipelines.splice(index, 1);
+            } else {
+                // 添加选择
+                selectedPipelines.push({
+                    id: pipeId,
+                    feature: feature,
+                    layer: layer
+                });
+            }
+            
+            // 更新显示
+            updateSelectedList();
+            renderPipelines(pipelinesData);
+        }
+        
+        function updateSelectedList() {
+            const count = selectedPipelines.length;
+            document.getElementById('selected-count').textContent = count;
+            document.getElementById('stat-selected').textContent = count;
+            
+            const listEl = document.getElementById('selected-list');
+            if (count === 0) {
+                listEl.innerHTML = '<div class="info-box">未选择管线</div>';
+                document.getElementById('btn-merge-confirm').disabled = true;
+            } else {
+                listEl.innerHTML = selectedPipelines.map((p, i) => `
+                    <div class="selected-item">
+                        <span>${i + 1}. ${p.id}</span>
+                        <span class="remove-btn" onclick="removeSelection(${i})">×</span>
+                    </div>
+                `).join('');
+                document.getElementById('btn-merge-confirm').disabled = count < 2;
+            }
+        }
+        
+        function removeSelection(index) {
+            selectedPipelines.splice(index, 1);
+            updateSelectedList();
+            renderPipelines(pipelinesData);
+        }
+        
+        function clearSelection() {
+            selectedPipelines = [];
+            updateSelectedList();
+            renderPipelines(pipelinesData);
+        }
+        
+        async function mergeSelected() {
+            if (selectedPipelines.length < 2) {
+                alert('请至少选择2条管线');
+                return;
+            }
+            
+            const unitName = prompt('请输入风险评估单元名称：', '风险单元_' + Date.now());
+            if (!unitName) return;
+            
+            try {
+                showLoading(true);
+                
+                const pipeIds = selectedPipelines.map(p => p.id);
+                
+                const response = await fetch(`${API_BASE}/merge_pipelines`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pipe_ids: pipeIds,
+                        unit_name: unitName
+                    })
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    addOperation('merge', `合并 ${pipeIds.length} 条管线为: ${unitName}`);
+                    await loadPipelineData();
+                    clearSelection();
+                    alert('✅ 合并成功！');
+                } else {
+                    alert('合并失败：' + result.error);
+                }
+            } catch (error) {
+                alert('操作失败：' + error.message);
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        // ==================== 编辑功能 ====================
+        function showEditForm(feature) {
+            const props = feature.properties;
+            
+            document.getElementById('edit-pipe-id').value = props.pipe_id || '';
+            document.getElementById('edit-pipe-length').value = 
+                props.pipe_length_m ? props.pipe_length_m.toFixed(1) + ' 米' : '';
+            document.getElementById('edit-road-name').value = props.matched_original_road_name || '';
+            document.getElementById('edit-risk-unit-name').value = props.risk_unit_name || '';
+            document.getElementById('edit-remarks').value = props.remarks || '';
+            document.getElementById('edit-modifier').value = '';
+            
+            // 保存当前编辑的管线
+            currentPipeline = feature;
+            
+            // 显示编辑面板
+            document.getElementById('edit-section').style.display = 'block';
+        }
+        
+        async function saveEdit() {
+            const riskUnitName = document.getElementById('edit-risk-unit-name').value.trim();
+            const remarks = document.getElementById('edit-remarks').value.trim();
+            const modifier = document.getElementById('edit-modifier').value.trim();
+            
+            if (!riskUnitName) {
+                alert('请输入风险单元名称');
+                return;
+            }
+            
+            if (!modifier) {
+                alert('请输入修改人姓名');
+                return;
+            }
+            
+            try {
+                showLoading(true);
+                
+                const response = await fetch(`${API_BASE}/update_pipeline`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pipe_id: currentPipeline.properties.pipe_id,
+                        risk_unit_name: riskUnitName,
+                        remarks: remarks,
+                        modifier: modifier,
+                        modify_time: new Date().toISOString()
+                    })
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    addOperation('edit', `编辑管线 ${currentPipeline.properties.pipe_id}: ${riskUnitName}`);
+                    await loadPipelineData();
+                    cancelEdit();
+                    alert('✅ 保存成功！');
+                } else {
+                    alert('保存失败：' + result.error);
+                }
+            } catch (error) {
+                alert('操作失败：' + error.message);
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        function cancelEdit() {
+            currentPipeline = null;
+            document.getElementById('edit-section').style.display = 'none';
+        }
+        
+        // ==================== 操作历史 ====================
+        function addOperation(type, description) {
+            const operation = {
+                type: type,
+                description: description,
+                time: new Date().toLocaleString('zh-CN')
+            };
+            
+            operations.push(operation);
+            updateOperationHistory();
+            
+            // 更新统计
+            document.getElementById('stat-operations').textContent = operations.length;
+        }
+        
+        function updateOperationHistory() {
+            const listEl = document.getElementById('history-list');
+            
+            if (operations.length === 0) {
+                listEl.innerHTML = '<div class="info-box">暂无操作记录</div>';
+            } else {
+                listEl.innerHTML = operations.slice().reverse().map(op => `
+                    <div class="history-item">
+                        <div class="time">${op.time}</div>
+                        <div class="action">${op.description}</div>
+                    </div>
+                `).join('');
+            }
+        }
+        
+        // ==================== 保存和导出 ====================
+        async function saveAllChanges() {
+            if (operations.length === 0) {
+                alert('没有需要保存的修改');
+                return;
+            }
+            
+            if (!confirm(`确定要保存所有 ${operations.length} 个操作吗？`)) {
+                return;
+            }
+            
+            try {
+                showLoading(true);
+                
+                const response = await fetch(`${API_BASE}/save_modifications`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        operations: operations,
+                        modifications: modificationsData
+                    })
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    alert('✅ 保存成功！\n\n保存位置：' + result.save_path);
+                    operations = [];
+                    updateOperationHistory();
+                } else {
+                    alert('保存失败：' + result.error);
+                }
+            } catch (error) {
+                alert('保存失败：' + error.message);
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        async function exportResults() {
+            try {
+                showLoading(true);
+                
+                const response = await fetch(`${API_BASE}/export_results`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        operations: operations
+                    })
+                });
+                
+                if (response.ok) {
+                    // 下载文件
+                    const blob = await response.blob();
+                    const url = window.URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `修改结果_${new Date().getTime()}.zip`;
+                    a.click();
+                    alert('✅ 导出成功！');
+                } else {
+                    alert('导出失败');
+                }
+            } catch (error) {
+                alert('导出失败：' + error.message);
+            } finally {
+                showLoading(false);
+            }
+        }
+        
+        function undoLastOperation() {
+            if (operations.length === 0) {
+                alert('没有可撤销的操作');
+                return;
+            }
+            
+            if (confirm('确定要撤销最后一个操作吗？')) {
+                operations.pop();
+                updateOperationHistory();
+                loadPipelineData();
+                alert('✅ 已撤销');
+            }
+        }
+        
+        // ==================== 工具函数 ====================
+        function showLoading(show) {
+            document.getElementById('loading-overlay').classList.toggle('active', show);
+        }
+        
+        function showPipelineDetails(feature) {
+            const props = feature.properties;
+            let html = '<div class="custom-popup">';
+            html += '<div class="popup-title">管线详情</div>';
+            html += '<div class="popup-content">';
+            html += `<strong>ID:</strong> ${props.pipe_id || '-'}<br>`;
+            html += `<strong>长度:</strong> ${props.pipe_length_m ? props.pipe_length_m.toFixed(1) + '米' : '-'}<br>`;
+            html += `<strong>匹配道路:</strong> ${props.matched_original_road_name || '-'}<br>`;
+            html += `<strong>风险单元:</strong> ${props.risk_unit_name || '未设置'}<br>`;
+            html += '</div></div>';
+            
+            L.popup()
+                .setLatLng(map.getCenter())
+                .setContent(html)
+                .openOn(map);
+        }
+        
+        // ==================== 页面初始化 ====================
+        window.onload = function() {
+            console.log('🛠️ 管线管理工具启动');
+            initMap();
+        };
+    </script>
+</body>
+</html>
+

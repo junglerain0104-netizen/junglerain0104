@@ -722,9 +722,20 @@
         // ==================== 地图初始化 ====================
         function initMap() {
             map = L.map('map').setView([25.5, 103.8], 14);
-            L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
-                subdomains: ['1', '2', '3', '4'],
-                attribution: '© 高德地图'
+            
+            // 天地图密钥（请替换为您自己的密钥）
+            // 申请地址：https://console.tianditu.gov.cn/
+            const tdtKey = '4c9f345930fbb9654d47342f8f84cf13';  // 示例密钥，请替换！
+            
+            // 天地图矢量底图（WGS84坐标系）
+            L.tileLayer(`http://t{s}.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=${tdtKey}`, {
+                subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+                attribution: '© 天地图 GS(2023)336号'
+            }).addTo(map);
+            
+            // 天地图矢量标注（中文地名）
+            L.tileLayer(`http://t{s}.tianditu.gov.cn/DataServer?T=cva_w&x={x}&y={y}&l={z}&tk=${tdtKey}`, {
+                subdomains: ['0', '1', '2', '3', '4', '5', '6', '7']
             }).addTo(map);
             
             // 点击地图空白处关闭详情面板
